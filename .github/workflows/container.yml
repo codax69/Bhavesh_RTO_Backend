@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,9 +22,15 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_name: ${{ steps.image.outputs.name }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Resolve lowercase GHCR image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rto-api" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -32,7 +39,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/rto-api
+          images: ${{ steps.image.outputs.name }}
           tags: |
             type=ref,event=branch
             type=ref,event=tag
@@ -59,62 +66,115 @@ jobs:
 
   deploy:
     name: Deploy to VPS
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
-    env:
-      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
-      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-      GHCR_USERNAME: ${{ github.actor }}
-      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      IMAGE: ghcr.io/${{ github.repository_owner }}/rto-api:sha-${{ github.sha }}
     steps:
-      - name: Configure SSH
-        run: |
-          : "${DEPLOY_HOST:?Set the DEPLOY_HOST repository secret}"
-          : "${DEPLOY_USER:?Set the DEPLOY_USER repository secret}"
-          : "${DEPLOY_PATH:?Set the DEPLOY_PATH repository secret}"
-          : "${DEPLOY_SSH_KEY:?Set the DEPLOY_SSH_KEY repository secret}"
-          : "${DEPLOY_KNOWN_HOSTS:?Set the DEPLOY_KNOWN_HOSTS repository secret}"
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
-          chmod 600 "$HOME/.ssh/deploy_key"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/known_hosts"
-
       - name: Pull and restart container on VPS
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/bhavesh-rto-backend' }}
+          GHCR_HAS_PAT: ${{ secrets.GHCR_TOKEN != '' }}
+          GHCR_USERNAME: ${{ secrets.GHCR_TOKEN != '' && (secrets.GHCR_USERNAME || github.repository_owner) || github.actor }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+          GHCR_IMAGE: ${{ needs.publish.outputs.image_name }}
+          IMAGE: ${{ needs.publish.outputs.image_name }}:sha-${{ github.sha }}
         run: |
           set -euo pipefail
+
+          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY; do
+            if [ -z "${!req}" ]; then
+              echo "Missing required secret: $req" >&2
+              exit 1
+            fi
+          done
+
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SERVER_SSH_KEY" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          trap 'rm -f "$HOME/.ssh/id_deploy"' EXIT
+
+          SSH_OPTS=(-i "$HOME/.ssh/id_deploy" -p "$SERVER_PORT" -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new)
+
           {
-            printf 'DEPLOY_PATH=%q\n' "$DEPLOY_PATH"
-            printf 'GHCR_USERNAME=%q\n' "$GHCR_USERNAME"
-            printf 'GHCR_TOKEN=%q\n' "$GHCR_TOKEN"
-            printf 'IMAGE=%q\n' "$IMAGE"
+            printf 'DEPLOY_PATH=%q GHCR_IMAGE=%q GHCR_USERNAME=%q GHCR_TOKEN=%q GHCR_HAS_PAT=%q IMAGE=%q\n' \
+              "$DEPLOY_PATH" \
+              "$GHCR_IMAGE" \
+              "$(printf '%s' "$GHCR_USERNAME" | tr -d '\r\n')" \
+              "$(printf '%s' "$GHCR_TOKEN" | tr -d '\r\n')" \
+              "$GHCR_HAS_PAT" \
+              "$IMAGE"
             cat <<'REMOTE_SCRIPT'
-          set -eu
-          test -f "$DEPLOY_PATH/.env"
+          set -euo pipefail
+          TARGET_DIR="${DEPLOY_PATH/#\~/$HOME}"
+          if [ ! -f "$TARGET_DIR/.env" ]; then
+            echo "Missing $TARGET_DIR/.env on server" >&2
+            exit 1
+          fi
+
           DOCKER_CONFIG="$(mktemp -d)"
           export DOCKER_CONFIG
+          LOGGED_IN=0
           cleanup() {
-            docker logout ghcr.io >/dev/null 2>&1 || true
+            if [ "$LOGGED_IN" = "1" ]; then
+              docker logout ghcr.io >/dev/null 2>&1 || true
+            fi
             rm -rf "$DOCKER_CONFIG"
           }
           trap cleanup EXIT
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
-          docker pull "$IMAGE"
+
+          if [ "$GHCR_HAS_PAT" = "true" ]; then
+            echo "Authenticating to ghcr.io using GHCR_TOKEN secret (user: $GHCR_USERNAME)"
+          else
+            echo "GHCR_TOKEN secret not set; trying GITHUB_TOKEN fallback for ghcr.io pull"
+          fi
+
+          if [ -n "${GHCR_TOKEN:-}" ]; then
+            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+            LOGGED_IN=1
+          fi
+
+          if ! docker pull "$IMAGE"; then
+            if [ "$GHCR_HAS_PAT" != "true" ]; then
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              LOGGED_IN=0
+              if ! docker pull "$IMAGE"; then
+                echo "GHCR pull denied. Either add a Classic PAT secret GHCR_TOKEN (scopes: read:packages, plus repo if private repo) + GHCR_USERNAME, or set the GitHub package visibility to Public." >&2
+                exit 1
+              fi
+            else
+              case "$GHCR_TOKEN" in
+                github_pat_*)
+                  echo "Error: GHCR_TOKEN is a Fine-Grained PAT (github_pat_*). GHCR requires a Classic PAT (ghp_*) with read:packages scope." >&2
+                  ;;
+              esac
+              GHCR_REPO="${GHCR_IMAGE#ghcr.io/}"
+              GH_USER_TMP=$(mktemp /tmp/gh_user.XXXXXX.json)
+              API_HEADERS=$(printf 'header = "Authorization: Bearer %s"\n' "$GHCR_TOKEN" | curl -sS -D - -o "$GH_USER_TMP" -K - https://api.github.com/user || true)
+              OAUTH_SCOPES=$(printf '%s\n' "$API_HEADERS" | tr -d '\r' | grep -i '^x-oauth-scopes:' || true)
+              TOKEN_LOGIN=$(grep -o '"login"[[:space:]]*:[[:space:]]*"[^"]*"' "$GH_USER_TMP" 2>/dev/null | head -n1 || true)
+              rm -f "$GH_USER_TMP"
+              GHCR_ERR=$(printf 'user = "%s:%s"\n' "$GHCR_USERNAME" "$GHCR_TOKEN" | curl -sS -K - "https://ghcr.io/token?service=ghcr.io&scope=repository:${GHCR_REPO}:pull" | grep -o '"errors":\[[^]]*\]' || true)
+              echo "Token debug -> ${TOKEN_LOGIN:-login:unknown} | ${OAUTH_SCOPES:-no x-oauth-scopes header (fine-grained or invalid token)} | repo=$GHCR_REPO | ${GHCR_ERR:-ghcr:ok}" >&2
+              echo "GHCR pull denied with GHCR_TOKEN. Verify GHCR_TOKEN is a Classic PAT (Tokens classic) with read:packages (and repo if private repo), or set the GitHub package visibility to Public." >&2
+              exit 1
+            fi
+          fi
+
           docker rm --force rto-api >/dev/null 2>&1 || true
           docker run --detach \
             --name rto-api \
             --restart unless-stopped \
-            --env-file "$DEPLOY_PATH/.env" \
+            --env-file "$TARGET_DIR/.env" \
             --publish 5000:5000 \
             "$IMAGE"
+
           attempt=0
           while [ "$attempt" -lt 45 ]; do
             state="$(docker inspect --format='{{.State.Status}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' rto-api)"
@@ -123,6 +183,7 @@ jobs:
             restarts="${rest%%|*}"
             health="${rest#*|}"
             if [ "$health" = healthy ]; then
+              docker image prune -f >/dev/null 2>&1 || true
               exit 0
             fi
             if [ "$health" = unhealthy ] || [ "$status" = exited ] || [ "$status" = dead ] || [ "${restarts:-0}" -ge 2 ]; then
@@ -135,11 +196,4 @@ jobs:
           docker logs rto-api
           exit 1
           REMOTE_SCRIPT
-          } | ssh \
-            -o BatchMode=yes \
-            -o ConnectTimeout=15 \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
-            -i "$HOME/.ssh/deploy_key" \
-            "$DEPLOY_USER@$DEPLOY_HOST" \
-            'bash -s'
+          } | ssh "${SSH_OPTS[@]}" "$SERVER_USER@$SERVER_HOST" 'bash -s'

@@ -90,16 +90,19 @@ Configure these repository secrets for deployment:
 
 | Secret | Value |
 | --- | --- |
-| `DEPLOY_HOST` | VPS hostname or IP |
-| `DEPLOY_USER` | SSH user that can run Docker |
-| `DEPLOY_SSH_KEY` | Private key for that user's SSH access |
-| `DEPLOY_KNOWN_HOSTS` | Verified SSH host-key entry for the VPS |
-| `DEPLOY_PATH` | Server directory containing the production `.env` file |
+| `SERVER_HOST` | VPS hostname or IP |
+| `SERVER_USER` | SSH user that can run Docker |
+| `SERVER_PORT` | Optional SSH port (defaults to `22`) |
+| `SERVER_SSH_KEY` | Private key for that user's SSH access |
+| `DEPLOY_PATH` | Optional server directory containing `.env` (defaults to `~/bhavesh-rto-backend`) |
+| `GHCR_TOKEN` | Optional Classic PAT (`read:packages`) if the GHCR package is private |
+| `GHCR_USERNAME` | Optional GHCR username for `GHCR_TOKEN` (defaults to repository owner) |
 
 Install Docker on the VPS and create the production `.env` file in
 `DEPLOY_PATH` before deploying. The container listens on port `5000`; configure
-your firewall or reverse proxy accordingly. The workflow uses `GITHUB_TOKEN`
-to pull the GHCR image, so no separate registry token secret is needed.
+your firewall or reverse proxy accordingly. The workflow falls back to
+`GITHUB_TOKEN` (and unauthenticated pull for public packages) when `GHCR_TOKEN`
+is unset.
 
 ### 4. Create the single admin
 
