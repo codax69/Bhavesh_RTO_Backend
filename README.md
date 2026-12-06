@@ -94,6 +94,7 @@ Configure these repository secrets for deployment:
 | `SERVER_USER` | SSH user that can run Docker |
 | `SERVER_PORT` | Optional SSH port (defaults to `22`) |
 | `SERVER_SSH_KEY` | Private key for that user's SSH access |
+| `SERVER_KNOWN_HOSTS` | Verified SSH host-key entry for the VPS (falls back to `DEPLOY_KNOWN_HOSTS`) |
 | `DEPLOY_PATH` | Optional server directory containing `.env` (defaults to `~/bhavesh-rto-backend`) |
 | `GHCR_TOKEN` | Optional Classic PAT (`read:packages`) if the GHCR package is private |
 | `GHCR_USERNAME` | Optional GHCR username for `GHCR_TOKEN` (defaults to repository owner) |

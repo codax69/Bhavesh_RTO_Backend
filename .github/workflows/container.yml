@@ -43,7 +43,7 @@ jobs:
           tags: |
             type=ref,event=branch
             type=ref,event=tag
-            type=sha,prefix=sha-
+            type=sha,prefix=sha-,format=long
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Log in to GitHub Container Registry
@@ -79,6 +79,7 @@ jobs:
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
           SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/bhavesh-rto-backend' }}
           GHCR_HAS_PAT: ${{ secrets.GHCR_TOKEN != '' }}
           GHCR_USERNAME: ${{ secrets.GHCR_TOKEN != '' && (secrets.GHCR_USERNAME || github.repository_owner) || github.actor }}
@@ -88,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY; do
+          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_KNOWN_HOSTS; do
             if [ -z "${!req}" ]; then
               echo "Missing required secret: $req" >&2
               exit 1
@@ -96,11 +97,18 @@ jobs:
           done
 
           install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$SERVER_SSH_KEY" > "$HOME/.ssh/id_deploy"
+          printf '%s\n' "$SERVER_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/id_deploy"
           chmod 600 "$HOME/.ssh/id_deploy"
-          trap 'rm -f "$HOME/.ssh/id_deploy"' EXIT
+          printf '%s\n' "$SERVER_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          trap 'rm -f "$HOME/.ssh/id_deploy" "$HOME/.ssh/known_hosts"' EXIT
 
-          SSH_OPTS=(-i "$HOME/.ssh/id_deploy" -p "$SERVER_PORT" -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new)
+          if ! ssh-keygen -y -P "" -f "$HOME/.ssh/id_deploy" >/dev/null 2>&1; then
+            echo "Invalid SERVER_SSH_KEY: must be an unencrypted OpenSSH or PEM private key with valid newlines." >&2
+            exit 1
+          fi
+
+          SSH_OPTS=(-i "$HOME/.ssh/id_deploy" -p "$SERVER_PORT" -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
 
           {
             printf 'DEPLOY_PATH=%q GHCR_IMAGE=%q GHCR_USERNAME=%q GHCR_TOKEN=%q GHCR_HAS_PAT=%q IMAGE=%q\n' \
