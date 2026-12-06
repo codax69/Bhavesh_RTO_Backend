@@ -152,13 +152,35 @@ jobs:
             cat <<'EOF'
           set -euo pipefail
           LOGGED_IN=0
+          USE_SUDO_DOCKER=0
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+
+          run_docker() {
+            if [ "$USE_SUDO_DOCKER" = "1" ]; then
+              sudo -n env "DOCKER_CONFIG=$DOCKER_CONFIG" "GHCR_IMAGE=$GHCR_IMAGE" "IMAGE_TAG=latest" docker "$@"
+            else
+              GHCR_IMAGE="$GHCR_IMAGE" IMAGE_TAG="latest" docker "$@"
+            fi
+          }
+
           cleanup() {
             rm -f "$TMP_COMPOSE"
             if [ "$LOGGED_IN" = "1" ]; then
-              docker logout ghcr.io >/dev/null 2>&1 || true
+              run_docker logout ghcr.io >/dev/null 2>&1 || true
             fi
+            rm -rf "$DOCKER_CONFIG"
           }
           trap cleanup EXIT
+
+          if ! docker info >/dev/null 2>&1; then
+            if command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+              USE_SUDO_DOCKER=1
+            else
+              echo "Cannot access Docker daemon as $(id -un) (/var/run/docker.sock permission denied or daemon stopped). Run on server: sudo usermod -aG docker $(id -un)" >&2
+              exit 1
+            fi
+          fi
 
           if [ -w "$REMOTE_DIR" ] && { [ ! -e "$REMOTE_DIR/docker-compose.yml" ] || [ -w "$REMOTE_DIR/docker-compose.yml" ]; }; then
             mv -f "$TMP_COMPOSE" "$REMOTE_DIR/docker-compose.yml"
@@ -180,16 +202,16 @@ jobs:
           fi
 
           if [ -n "${GHCR_TOKEN:-}" ]; then
-            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+            printf '%s\n' "$GHCR_TOKEN" | run_docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
             LOGGED_IN=1
           fi
 
           echo "Pulling ${GHCR_IMAGE}:latest"
-          if ! GHCR_IMAGE="$GHCR_IMAGE" IMAGE_TAG="latest" docker compose pull; then
+          if ! run_docker compose pull; then
             if [ "$GHCR_HAS_PAT" != "true" ]; then
-              docker logout ghcr.io >/dev/null 2>&1 || true
+              run_docker logout ghcr.io >/dev/null 2>&1 || true
               LOGGED_IN=0
-              if ! GHCR_IMAGE="$GHCR_IMAGE" IMAGE_TAG="latest" docker compose pull; then
+              if ! run_docker compose pull; then
                 echo "GHCR pull denied. Either add a Classic PAT secret GHCR_TOKEN (scopes: read:packages, plus repo if private repo) + GHCR_USERNAME, or set the GitHub package visibility to Public." >&2
                 exit 1
               fi
@@ -212,8 +234,8 @@ jobs:
             fi
           fi
 
-          GHCR_IMAGE="$GHCR_IMAGE" IMAGE_TAG="latest" docker compose up -d --remove-orphans
-          docker image prune -f
-          docker compose ps
+          run_docker compose up -d --remove-orphans
+          run_docker image prune -f
+          run_docker compose ps
           EOF
           } | ssh "${SSH_OPTS[@]}" "$SERVER_USER@$SERVER_HOST" 'bash -s'
