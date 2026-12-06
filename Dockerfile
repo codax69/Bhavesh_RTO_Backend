@@ -21,7 +21,8 @@ RUN npm run build \
 FROM alpine:3.21 AS runtime
 
 ENV NODE_ENV=production \
-    PORT=5000
+    PORT=5000 \
+    PM2_HOME=/tmp/.pm2
 
 WORKDIR /app
 
@@ -30,7 +31,7 @@ RUN apk add --no-cache nodejs \
     && adduser -S -u 10001 -G app app
 
 COPY --from=production-deps --chown=10001:10001 /app/node_modules ./node_modules
-COPY --chown=10001:10001 package.json ./
+COPY --chown=10001:10001 package.json ecosystem.config.cjs ./
 COPY --from=build --chown=10001:10001 /app/dist ./dist
 
 USER 10001:10001
@@ -40,4 +41,4 @@ EXPOSE 5000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-5000}/api/health" || exit 1
 
-CMD ["node", "dist/server.js"]
+CMD ["./node_modules/.bin/pm2-runtime", "ecosystem.config.cjs", "--env", "production"]
