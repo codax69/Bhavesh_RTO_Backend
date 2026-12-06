@@ -1,9 +1,13 @@
-FROM node:22-alpine AS production-deps
+FROM alpine:3.21 AS production-deps
 
 WORKDIR /app
 
+RUN apk add --no-cache nodejs npm
+
 COPY package*.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
+RUN npm ci --omit=dev --no-audit --no-fund \
+    && find node_modules -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.ts' -o -name '*.md' -o -iname 'LICENSE*' -o -iname 'CHANGELOG*' \) -delete \
+    && find node_modules -type d \( -name 'test' -o -name 'tests' -o -name '__tests__' -o -name 'docs' -o -name 'example' -o -name 'examples' -o -name '.github' \) -prune -exec rm -rf {} +
 
 FROM production-deps AS build
 
@@ -11,16 +15,18 @@ RUN npm ci --prefer-offline --no-audit --no-fund
 
 COPY tsconfig.json ./
 COPY src ./src
-RUN npm run build
+RUN npm run build \
+    && find dist -name '*.map' -delete
 
-FROM node:22-alpine AS runtime
+FROM alpine:3.21 AS runtime
 
 ENV NODE_ENV=production \
     PORT=5000
 
 WORKDIR /app
 
-RUN addgroup -S -g 10001 app \
+RUN apk add --no-cache nodejs \
+    && addgroup -S -g 10001 app \
     && adduser -S -u 10001 -G app app
 
 COPY --from=production-deps --chown=10001:10001 /app/node_modules ./node_modules

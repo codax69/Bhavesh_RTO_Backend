@@ -1,4 +1,4 @@
-name: Build and publish container
+name: CI/CD
 
 on:
   pull_request:
@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: Typecheck, build, and publish container
+  ci-and-publish:
+    name: Test, build, and publish container
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -27,6 +27,60 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build TypeScript
+        run: npm run build
+
+      - name: Prepare slim Docker context
+        run: |
+          set -euo pipefail
+          npm prune --omit=dev --no-audit --no-fund
+          find dist -name '*.map' -delete
+          find node_modules -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.ts' -o -name '*.md' -o -iname 'LICENSE*' -o -iname 'CHANGELOG*' \) -delete
+          find node_modules -type d \( -name 'test' -o -name 'tests' -o -name '__tests__' -o -name 'docs' -o -name 'example' -o -name 'examples' -o -name '.github' \) -prune -exec rm -rf {} +
+
+          CTX="${{ runner.temp }}/docker-ctx"
+          mkdir -p "$CTX"
+          cp package.json "$CTX/"
+          mv dist "$CTX/dist"
+          mv node_modules "$CTX/node_modules"
+          cat <<'EOF' > "$CTX/Dockerfile"
+          FROM alpine:3.21
+
+          ENV NODE_ENV=production \
+              PORT=5000
+
+          WORKDIR /app
+
+          RUN apk add --no-cache nodejs \
+              && addgroup -S -g 10001 app \
+              && adduser -S -u 10001 -G app app
+
+          COPY --chown=10001:10001 node_modules ./node_modules
+          COPY --chown=10001:10001 package.json ./
+          COPY --chown=10001:10001 dist ./dist
+
+          USER 10001:10001
+
+          EXPOSE 5000
+
+          HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+            CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-5000}/api/health" || exit 1
+
+          CMD ["node", "dist/server.js"]
+          EOF
 
       - name: Resolve lowercase GHCR image name
         id: image
@@ -54,20 +108,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and publish
+      - name: Package and publish slim image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ runner.temp }}/docker-ctx
+          file: ${{ runner.temp }}/docker-ctx/Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=rto-api
-          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=rto-api,mode=max' || '' }}
+          provenance: false
+          cache-from: type=gha,scope=rto-api-base
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=rto-api-base,mode=min' || '' }}
 
   deploy:
     name: Deploy to VPS
     if: github.event_name != 'pull_request'
-    needs: publish
+    needs: ci-and-publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -83,8 +139,8 @@ jobs:
           GHCR_HAS_PAT: ${{ secrets.GHCR_TOKEN != '' }}
           GHCR_USERNAME: ${{ secrets.GHCR_TOKEN != '' && (secrets.GHCR_USERNAME || github.repository_owner) || github.actor }}
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
-          GHCR_IMAGE: ${{ needs.publish.outputs.image_name }}
-          IMAGE: ${{ needs.publish.outputs.image_name }}:sha-${{ github.sha }}
+          GHCR_IMAGE: ${{ needs.ci-and-publish.outputs.image_name }}
+          IMAGE: ${{ needs.ci-and-publish.outputs.image_name }}:sha-${{ github.sha }}
         run: |
           set -euo pipefail
 
@@ -96,12 +152,49 @@ jobs:
           done
 
           install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$SERVER_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/id_deploy"
-          chmod 600 "$HOME/.ssh/id_deploy"
           trap 'rm -f "$HOME/.ssh/id_deploy"' EXIT
+          python3 - <<'PY' > "$HOME/.ssh/id_deploy"
+          import base64, os, re, sys, textwrap
 
-          if ! ssh-keygen -y -P "" -f "$HOME/.ssh/id_deploy" >/dev/null 2>&1; then
-            echo "Invalid SERVER_SSH_KEY: must be an unencrypted OpenSSH or PEM private key with valid newlines." >&2
+          raw = os.environ.get('SERVER_SSH_KEY', '').replace('\r', '').strip()
+          if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+              raw = raw[1:-1].strip()
+          if '\\n' in raw and '\n' not in raw:
+              raw = raw.replace('\\n', '\n')
+          if 'PRIVATE KEY' not in raw:
+              try:
+                  decoded = base64.b64decode(re.sub(r'\s+', '', raw), validate=True).decode('utf-8', 'strict')
+                  if 'PRIVATE KEY' in decoded:
+                      raw = decoded.replace('\r', '').strip()
+              except Exception:
+                  pass
+          m = re.match(r'^(-----BEGIN [A-Z0-9 ]+-----)\s*(.*?)\s*(-----END [A-Z0-9 ]+-----)$', raw, re.S)
+          if m and ':' not in m.group(2) and (raw.count('\n') < 2 or any(len(line) > 80 for line in raw.splitlines())):
+              body = re.sub(r'\s+', '', m.group(2))
+              raw = f"{m.group(1)}\n" + "\n".join(textwrap.wrap(body, 70)) + f"\n{m.group(3)}"
+          else:
+              raw = "\n".join(line.strip() for line in raw.splitlines())
+          sys.stdout.write(raw + "\n")
+          PY
+          chmod 600 "$HOME/.ssh/id_deploy"
+
+          if ! key_err="$(ssh-keygen -y -P "" -f "$HOME/.ssh/id_deploy" 2>&1 >/dev/null)"; then
+            python3 - <<'PY' "$key_err" >&2
+          import os, re, sys
+
+          raw = os.environ.get('SERVER_SSH_KEY', '').replace('\r', '').strip()
+          err = sys.argv[1].strip()
+          if re.match(r'^(ssh-|ecdsa-|sk-)', raw):
+              print("Invalid SERVER_SSH_KEY: looks like a PUBLIC key; paste the PRIVATE key instead.")
+          elif 'incorrect passphrase' in err:
+              print("Invalid SERVER_SSH_KEY: key is passphrase-protected; use an unencrypted deploy key.")
+          else:
+              has_begin = '-----BEGIN ' in raw
+              has_end = '-----END ' in raw
+              lines = len([line for line in raw.splitlines() if line.strip()])
+              print(f"Invalid SERVER_SSH_KEY (lines={lines}, has_begin={has_begin}, has_end={has_end}): {err}")
+              print("Ensure the secret contains the full unencrypted private key from -----BEGIN ... PRIVATE KEY----- through -----END ... PRIVATE KEY-----.")
+          PY
             exit 1
           fi
 
