@@ -1,0 +1,560 @@
+import fs from 'node:fs';
+import PDFDocument from 'pdfkit';
+import { CATEGORY_LABELS, PAYMENT_METHOD_LABELS, SERVICE_LINE } from '../../config/constants.js';
+import { dec } from '../../utils/money.js';
+import { dateOnly, formatDdMmYyyy, todayIso } from '../../utils/dates.js';
+
+type AnyRecord = Record<string, any>;
+
+const NAVY = '#1e3a5f';
+const GOLD = '#eab308';
+const DARK = '#0f172a';
+const MUTED = '#64748b';
+const BORDER = '#e2e8f0';
+const LIGHT = '#f8fafc';
+
+const PAGE_WIDTH = 595.28;
+const PAGE_HEIGHT = 841.89;
+const MARGIN = 36;
+const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
+const BOTTOM_LIMIT = PAGE_HEIGHT - 46;
+
+const FONT_CANDIDATES = [
+  {
+    regular: '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    bold: '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+  },
+  {
+    regular: '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+    bold: '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+  },
+  {
+    regular: 'C:\\Windows\\Fonts\\arial.ttf',
+    bold: 'C:\\Windows\\Fonts\\arialbd.ttf',
+  },
+];
+
+interface FontSet {
+  regular: string;
+  bold: string;
+  supportsRupee: boolean;
+}
+
+function detectFonts(): FontSet {
+  for (const candidate of FONT_CANDIDATES) {
+    if (fs.existsSync(candidate.regular)) {
+      return {
+        regular: candidate.regular,
+        bold: fs.existsSync(candidate.bold) ? candidate.bold : candidate.regular,
+        supportsRupee: true,
+      };
+    }
+  }
+  return { regular: 'Helvetica', bold: 'Helvetica-Bold', supportsRupee: false };
+}
+
+function registerFonts(doc: PDFKit.PDFDocument, fonts: FontSet): FontSet {
+  if (fonts.regular === 'Helvetica') return fonts;
+  try {
+    doc.registerFont('AppRegular', fonts.regular);
+    doc.registerFont('AppBold', fonts.bold);
+    return { regular: 'AppRegular', bold: 'AppBold', supportsRupee: fonts.supportsRupee };
+  } catch {
+    return { regular: 'Helvetica', bold: 'Helvetica-Bold', supportsRupee: false };
+  }
+}
+
+/** Indian digit grouping, e.g. 1234567.8 -> ₹12,34,567.80 */
+function inr(value: unknown, fonts: FontSet): string {
+  const amount = dec(value as any).toFixed(2);
+  const [rupeesRaw, paise] = amount.split('.');
+  const negative = rupeesRaw.startsWith('-');
+  const rupees = negative ? rupeesRaw.slice(1) : rupeesRaw;
+
+  let grouped = rupees;
+  if (rupees.length > 3) {
+    const last3 = rupees.slice(-3);
+    let body = rupees.slice(0, -3);
+    const groups: string[] = [];
+    while (body.length) {
+      groups.unshift(body.slice(-2));
+      body = body.slice(0, -2);
+    }
+    grouped = `${groups.join(',')},${last3}`;
+  }
+
+  const prefix = fonts.supportsRupee ? '₹' : 'Rs. ';
+  return `${negative ? '-' : ''}${prefix}${grouped}.${paise}`;
+}
+
+function methodLabel(method: string | null | undefined): string {
+  if (!method) return '—';
+  return PAYMENT_METHOD_LABELS[method as keyof typeof PAYMENT_METHOD_LABELS] || method;
+}
+
+function categoryLabel(category: string | null | undefined): string {
+  if (!category) return '—';
+  return CATEGORY_LABELS[category as keyof typeof CATEGORY_LABELS] || category;
+}
+
+function drawPageFrame(doc: PDFKit.PDFDocument): void {
+  doc.save();
+  doc.strokeColor(NAVY).lineWidth(1.8);
+  doc.roundedRect(20, 20, PAGE_WIDTH - 40, PAGE_HEIGHT - 40, 8).stroke();
+  doc.strokeColor(GOLD).lineWidth(0.9);
+  doc.roundedRect(24, 24, PAGE_WIDTH - 48, PAGE_HEIGHT - 48, 5).stroke();
+  doc.restore();
+}
+
+function ensureSpace(doc: PDFKit.PDFDocument, needed: number): void {
+  if (doc.y + needed > BOTTOM_LIMIT) {
+    doc.addPage();
+    doc.y = 58;
+  }
+}
+
+function sectionHeading(doc: PDFKit.PDFDocument, fonts: FontSet, text: string): void {
+  ensureSpace(doc, 24);
+  doc.fillColor(NAVY).font(fonts.bold).fontSize(11).text(text, MARGIN, doc.y);
+  doc.y += 5;
+}
+
+function drawHeader(
+  doc: PDFKit.PDFDocument,
+  fonts: FontSet,
+  meta: { receiptNo: string; issuedOn: string; preparedBy: string },
+): void {
+  const top = 42;
+  const height = 88;
+
+  doc.save();
+  doc.fillColor(NAVY).rect(MARGIN, top, CONTENT_WIDTH, height).fill();
+  doc.fillColor(GOLD).rect(MARGIN, top + height, CONTENT_WIDTH, 2.5).fill();
+  doc.restore();
+
+  // Logo chip
+  doc.save();
+  doc.circle(MARGIN + 27, top + 32, 16).fillAndStroke('#ffffff', GOLD);
+  doc.restore();
+  doc
+    .fillColor(NAVY)
+    .font(fonts.bold)
+    .fontSize(13)
+    .text('BS', MARGIN + 14, top + 26, { width: 26, align: 'center' });
+
+  doc.fillColor('#ffffff').font(fonts.bold).fontSize(19).text('Bhavesh Solanki', MARGIN + 54, top + 12);
+  doc
+    .fillColor('#cbd5e1')
+    .font(fonts.regular)
+    .fontSize(9.5)
+    .text('RTO & Insurance Advisor', MARGIN + 54, top + 36);
+  doc
+    .fillColor(GOLD)
+    .font(fonts.bold)
+    .fontSize(10)
+    .text('+91 8866787500', MARGIN + 54, top + 51);
+
+  const rightX = MARGIN + CONTENT_WIDTH - 190;
+  doc
+    .fillColor(GOLD)
+    .font(fonts.bold)
+    .fontSize(13)
+    .text('PAYMENT RECEIPT', rightX, top + 13, { width: 180, align: 'right' });
+  doc
+    .fillColor('#e2e8f0')
+    .font(fonts.regular)
+    .fontSize(8.5)
+    .text(
+      `Receipt No: ${meta.receiptNo}\nIssued On: ${meta.issuedOn}\nPrepared by: ${meta.preparedBy}`,
+      rightX,
+      top + 35,
+      { width: 180, align: 'right', lineGap: 2 },
+    );
+
+  doc.y = top + height + 14;
+}
+
+interface InfoRow {
+  label: string;
+  value: string;
+  label2: string;
+  value2: string;
+}
+
+function drawInfoBox(doc: PDFKit.PDFDocument, fonts: FontSet, rows: InfoRow[]): void {
+  const widths = [82, 170, 82, CONTENT_WIDTH - 82 - 170 - 82];
+  const rowHeight = 26;
+  const height = rows.length * rowHeight;
+  ensureSpace(doc, height + 10);
+  const top = doc.y;
+
+  doc.save();
+  doc.fillColor(LIGHT).rect(MARGIN, top, CONTENT_WIDTH, height).fill();
+  doc.strokeColor(BORDER).lineWidth(0.8).rect(MARGIN, top, CONTENT_WIDTH, height).stroke();
+
+  let x = MARGIN;
+  for (let i = 0; i < widths.length - 1; i += 1) {
+    x += widths[i];
+    doc.moveTo(x, top).lineTo(x, top + height).stroke();
+  }
+  for (let i = 1; i < rows.length; i += 1) {
+    doc.moveTo(MARGIN, top + i * rowHeight).lineTo(MARGIN + CONTENT_WIDTH, top + i * rowHeight).stroke();
+  }
+  doc.restore();
+
+  rows.forEach((row, index) => {
+    const y = top + index * rowHeight + 8;
+    const values = [row.label, row.value, row.label2, row.value2];
+    let cellX = MARGIN + 9;
+    values.forEach((value, column) => {
+      const isLabel = column % 2 === 0;
+      doc
+        .fillColor(isLabel ? NAVY : DARK)
+        .font(isLabel ? fonts.bold : fonts.regular)
+        .fontSize(9.3)
+        .text(String(value ?? '—'), cellX, y, {
+          width: widths[column] - 16,
+          height: rowHeight - 10,
+          ellipsis: true,
+        });
+      cellX += widths[column];
+    });
+  });
+
+  doc.y = top + height + 14;
+}
+
+function drawTable(
+  doc: PDFKit.PDFDocument,
+  fonts: FontSet,
+  headers: string[],
+  rows: string[][],
+  widths: number[],
+  align: Array<'left' | 'center' | 'right'>,
+): void {
+  const headerHeight = 24;
+  const rowHeight = 22;
+  const totalWidth = widths.reduce((sum, width) => sum + width, 0);
+
+  const drawTableHeader = (topY: number): number => {
+    doc.save();
+    doc.fillColor(NAVY).rect(MARGIN, topY, totalWidth, headerHeight).fill();
+    doc.restore();
+
+    let headerX = MARGIN;
+    headers.forEach((header, index) => {
+      doc
+        .fillColor('#ffffff')
+        .font(fonts.bold)
+        .fontSize(8.6)
+        .text(header, headerX + 5, topY + 8, {
+          width: widths[index] - 10,
+          align: align[index],
+        });
+      headerX += widths[index];
+    });
+    return topY + headerHeight;
+  };
+
+  const strokeSegmentGrid = (topY: number, rowCount: number): void => {
+    const segmentHeight = headerHeight + rowCount * rowHeight;
+    doc.save();
+    doc.strokeColor(BORDER).lineWidth(0.6).rect(MARGIN, topY, totalWidth, segmentHeight).stroke();
+
+    let lineX = MARGIN;
+    for (let i = 0; i < widths.length - 1; i += 1) {
+      lineX += widths[i];
+      doc.moveTo(lineX, topY).lineTo(lineX, topY + segmentHeight).stroke();
+    }
+    for (let i = 1; i <= rowCount; i += 1) {
+      const y = topY + headerHeight + (i - 1) * rowHeight;
+      doc.moveTo(MARGIN, y).lineTo(MARGIN + totalWidth, y).stroke();
+    }
+    doc.restore();
+  };
+
+  // Reserve at least the header and first row on the current page.
+  ensureSpace(doc, headerHeight + (rows.length ? rowHeight : 0) + 8);
+  let segmentTop = doc.y;
+  let rowY = drawTableHeader(segmentTop);
+  let rowsInSegment = 0;
+
+  rows.forEach((row, rowIndex) => {
+    if (rowY + rowHeight > BOTTOM_LIMIT) {
+      strokeSegmentGrid(segmentTop, rowsInSegment);
+      doc.addPage();
+      doc.y = 58;
+      segmentTop = doc.y;
+      rowY = drawTableHeader(segmentTop);
+      rowsInSegment = 0;
+    }
+
+    if (rowIndex % 2 === 0) {
+      doc.save();
+      doc.fillColor(LIGHT).rect(MARGIN, rowY, totalWidth, rowHeight).fill();
+      doc.restore();
+    }
+
+    let cellX = MARGIN;
+    row.forEach((cell, column) => {
+      doc
+        .fillColor(DARK)
+        .font(fonts.regular)
+        .fontSize(8.6)
+        .text(String(cell ?? '—'), cellX + 5, rowY + 7, {
+          width: widths[column] - 10,
+          align: align[column],
+          height: rowHeight - 8,
+          ellipsis: true,
+        });
+      cellX += widths[column];
+    });
+
+    rowY += rowHeight;
+    rowsInSegment += 1;
+  });
+
+  strokeSegmentGrid(segmentTop, rowsInSegment);
+  doc.y = rowY + 14;
+}
+
+function drawSummary(
+  doc: PDFKit.PDFDocument,
+  fonts: FontSet,
+  items: Array<{ label: string; value: string; bg: string; color: string }>,
+): void {
+  const height = 52;
+  ensureSpace(doc, height + 14);
+  const top = doc.y;
+  const gap = 4;
+  const width = (CONTENT_WIDTH - gap * 2) / 3;
+
+  items.forEach((item, index) => {
+    const x = MARGIN + index * (width + gap);
+    doc.save();
+    doc.fillColor(item.bg).rect(x, top, width, height).fill();
+    doc.strokeColor(BORDER).lineWidth(0.8).rect(x, top, width, height).stroke();
+    doc.restore();
+
+    doc
+      .fillColor(item.color)
+      .font(fonts.bold)
+      .fontSize(9)
+      .text(item.label, x, top + 10, { width, align: 'center' });
+    doc
+      .fillColor(item.color)
+      .font(fonts.bold)
+      .fontSize(13)
+      .text(item.value, x, top + 26, { width, align: 'center' });
+  });
+
+  doc.y = top + height + 18;
+}
+
+function drawSignatureAndFooter(doc: PDFKit.PDFDocument, fonts: FontSet): void {
+  ensureSpace(doc, 80);
+  const lineY = doc.y + 10;
+  doc.save();
+  doc.strokeColor(NAVY).lineWidth(1);
+  doc.moveTo(MARGIN + CONTENT_WIDTH - 165, lineY).lineTo(MARGIN + CONTENT_WIDTH, lineY).stroke();
+  doc.restore();
+  doc
+    .fillColor(MUTED)
+    .font(fonts.regular)
+    .fontSize(9.3)
+    .text('Authorized Signatory', MARGIN + CONTENT_WIDTH - 165, lineY + 6, {
+      width: 165,
+      align: 'right',
+    });
+
+  doc.y = lineY + 28;
+  doc.save();
+  doc.strokeColor(BORDER).lineWidth(0.6);
+  doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + CONTENT_WIDTH, doc.y).stroke();
+  doc.restore();
+
+  doc
+    .fillColor(MUTED)
+    .font(fonts.regular)
+    .fontSize(8.5)
+    .text(SERVICE_LINE, MARGIN, doc.y + 8, { width: CONTENT_WIDTH, align: 'center' });
+  doc
+    .fillColor(NAVY)
+    .font(fonts.bold)
+    .fontSize(10)
+    .text('We value your trust — and look forward to serving you again.', MARGIN, doc.y + 4, {
+      width: CONTENT_WIDTH,
+      align: 'center',
+    });
+}
+
+function renderDocument(
+  meta: { title: string; author: string },
+  build: (doc: PDFKit.PDFDocument, fonts: FontSet) => void,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: 'A4',
+      margins: { top: 42, bottom: 34, left: MARGIN, right: MARGIN },
+      bufferPages: true,
+      info: { Title: meta.title, Author: meta.author },
+    });
+
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    const fonts = registerFonts(doc, detectFonts());
+    doc.on('pageAdded', () => drawPageFrame(doc));
+    drawPageFrame(doc);
+
+    try {
+      build(doc, fonts);
+      doc.end();
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+export async function generatePdfReceipt(
+  customer: AnyRecord,
+  payments: AnyRecord[],
+  totalPaid: number,
+  totalPending: number,
+  adminName = 'Bhavesh Solanki',
+): Promise<Buffer> {
+  return renderDocument(
+    { title: `Receipt — ${customer.name}`, author: adminName },
+    (doc, fonts) => {
+      drawHeader(doc, fonts, {
+        receiptNo: payments[0]?.receiptNumber || '—',
+        issuedOn: formatDdMmYyyy(todayIso()),
+        preparedBy: adminName,
+      });
+
+      sectionHeading(doc, fonts, 'BILLED TO / CUSTOMER DETAILS');
+      drawInfoBox(doc, fonts, [
+        {
+          label: 'Customer Name',
+          value: customer.name || '—',
+          label2: 'Contact',
+          value2: customer.contactNumber || '—',
+        },
+        {
+          label: 'Category',
+          value: categoryLabel(customer.category),
+          label2: 'Vehicle No.',
+          value2: customer.vehicleNumber || '—',
+        },
+        {
+          label: 'Start Date',
+          value: formatDdMmYyyy(customer.startDate),
+          label2: 'Expiry Date',
+          value2: formatDdMmYyyy(customer.endDate),
+        },
+      ]);
+
+      sectionHeading(doc, fonts, 'PAYMENT HISTORY');
+      const paymentRows = payments.map((payment, index) => [
+        String(index + 1),
+        formatDdMmYyyy(payment.paymentDate),
+        payment.receiptNumber || '—',
+        methodLabel(payment.method),
+        inr(payment.amount, fonts),
+      ]);
+      if (!paymentRows.length) {
+        paymentRows.push(['—', 'No payments recorded yet', '', '', '—']);
+      }
+      drawTable(
+        doc,
+        fonts,
+        ['#', 'Date', 'Receipt No.', 'Method', 'Amount'],
+        paymentRows,
+        [36, 104, 149, 104, CONTENT_WIDTH - 36 - 104 - 149 - 104],
+        ['center', 'center', 'left', 'center', 'right'],
+      );
+
+      sectionHeading(doc, fonts, 'PAYMENT SUMMARY');
+      drawSummary(doc, fonts, [
+        { label: 'Total Amount', value: inr(customer.amountTotal, fonts), bg: '#dbeafe', color: NAVY },
+        { label: 'Amount Collected', value: inr(totalPaid, fonts), bg: '#d1fae5', color: '#065f46' },
+        { label: 'Amount Pending', value: inr(totalPending, fonts), bg: '#fef3c7', color: '#92400e' },
+      ]);
+
+      drawSignatureAndFooter(doc, fonts);
+    },
+  );
+}
+
+export async function generateManualPdfReceipt(
+  formData: AnyRecord,
+  adminName = 'Bhavesh Solanki',
+): Promise<Buffer> {
+  const rawDate = formData.date || '';
+  const payDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayIso();
+  const payDateStr = formatDdMmYyyy(payDate);
+  const receiptNo =
+    formData.receipt_number || `MNL-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}`;
+
+  const amountTotal = dec(formData.amount_total as any);
+  const amountPaid = dec(formData.amount_paid as any);
+  const amountPending = dec(formData.amount_pending as any);
+
+  return renderDocument(
+    { title: `Manual Receipt — ${formData.name || '—'}`, author: adminName },
+    (doc, fonts) => {
+      drawHeader(doc, fonts, {
+        receiptNo,
+        issuedOn: formatDdMmYyyy(todayIso()),
+        preparedBy: adminName,
+      });
+
+      sectionHeading(doc, fonts, 'BILLED TO / CUSTOMER DETAILS');
+      drawInfoBox(doc, fonts, [
+        {
+          label: 'Customer Name',
+          value: formData.name || '—',
+          label2: 'Contact',
+          value2: formData.contact_number || '—',
+        },
+        {
+          label: 'Service',
+          value: formData.service || '—',
+          label2: 'Vehicle No.',
+          value2: formData.vehicle_number || '—',
+        },
+        {
+          label: 'Date',
+          value: payDateStr,
+          label2: 'Payment Method',
+          value2: formData.method || '—',
+        },
+      ]);
+
+      sectionHeading(doc, fonts, 'PAYMENT DETAILS');
+      const paymentRows =
+        amountPaid.greaterThan(0)
+          ? [['1', payDateStr, receiptNo, formData.method || '—', inr(amountPaid, fonts)]]
+          : [['—', 'No payment recorded', '', '', '—']];
+      drawTable(
+        doc,
+        fonts,
+        ['#', 'Date', 'Receipt No.', 'Method', 'Amount'],
+        paymentRows,
+        [36, 104, 149, 104, CONTENT_WIDTH - 36 - 104 - 149 - 104],
+        ['center', 'center', 'left', 'center', 'right'],
+      );
+
+      sectionHeading(doc, fonts, 'PAYMENT SUMMARY');
+      drawSummary(doc, fonts, [
+        { label: 'Total Amount', value: inr(amountTotal, fonts), bg: '#dbeafe', color: NAVY },
+        { label: 'Amount Collected', value: inr(amountPaid, fonts), bg: '#d1fae5', color: '#065f46' },
+        { label: 'Amount Pending', value: inr(amountPending, fonts), bg: '#fef3c7', color: '#92400e' },
+      ]);
+
+      drawSignatureAndFooter(doc, fonts);
+    },
+  );
+}
