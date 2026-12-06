@@ -104,6 +104,7 @@ jobs:
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
           SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/bhavesh-rto-backend' }}
           GHCR_HAS_PAT: ${{ secrets.GHCR_TOKEN != '' }}
           GHCR_USERNAME: ${{ secrets.GHCR_TOKEN != '' && (secrets.GHCR_USERNAME || github.repository_owner) || github.actor }}
@@ -113,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY; do
+          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_KNOWN_HOSTS; do
             if [ -z "${!req}" ]; then
               echo "Missing required secret: $req" >&2
               exit 1
@@ -121,7 +122,13 @@ jobs:
           done
 
           install -m 700 -d "$HOME/.ssh"
-          trap 'rm -f "$HOME/.ssh/id_deploy"' EXIT
+          trap 'rm -f "$HOME/.ssh/id_deploy" "$HOME/.ssh/known_hosts"' EXIT
+          printf '%s\n' "$SERVER_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          if ! grep -q '[^[:space:]]' "$HOME/.ssh/known_hosts"; then
+            echo "Invalid SERVER_KNOWN_HOSTS: must contain at least one host key entry." >&2
+            exit 1
+          fi
           python3 - <<'PY' > "$HOME/.ssh/id_deploy"
           import base64, os, re, sys, textwrap
 
@@ -157,7 +164,8 @@ jobs:
             -p "$SERVER_PORT"
             -o BatchMode=yes
             -o ConnectTimeout=15
-            -o StrictHostKeyChecking=accept-new
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
           )
 
           {
