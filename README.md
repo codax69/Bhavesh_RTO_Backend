@@ -66,6 +66,41 @@ npm run build
 npm start
 ```
 
+### Run with Docker
+
+Build the production image locally and run it with a production-configured
+environment file (never bake secrets into the image):
+
+```bash
+docker build -t rto-api .
+docker run --rm -p 5000:5000 --env-file .env rto-api
+```
+
+The image is built in stages, installs production dependencies only in its
+runtime layer, and runs as an unprivileged user. The included health check uses
+`/api/health`.
+
+GitHub Actions typechecks and builds on pull requests to `main`. Pushes to
+`main` and version tags (`v*`) publish `ghcr.io/<owner>/rto-api` to GitHub
+Container Registry. The default branch also receives the `latest` tag; all
+images receive a commit SHA tag. Pull requests build the image without
+publishing it. Pushes also deploy the SHA-tagged image to a VPS over SSH.
+
+Configure these repository secrets for deployment:
+
+| Secret | Value |
+| --- | --- |
+| `DEPLOY_HOST` | VPS hostname or IP |
+| `DEPLOY_USER` | SSH user that can run Docker |
+| `DEPLOY_SSH_KEY` | Private key for that user's SSH access |
+| `DEPLOY_KNOWN_HOSTS` | Verified SSH host-key entry for the VPS |
+| `DEPLOY_PATH` | Server directory containing the production `.env` file |
+
+Install Docker on the VPS and create the production `.env` file in
+`DEPLOY_PATH` before deploying. The container listens on port `5000`; configure
+your firewall or reverse proxy accordingly. The workflow uses `GITHUB_TOKEN`
+to pull the GHCR image, so no separate registry token secret is needed.
+
 ### 4. Create the single admin
 
 The signup flow (`POST /api/auth/register`) sends a verification email and is
