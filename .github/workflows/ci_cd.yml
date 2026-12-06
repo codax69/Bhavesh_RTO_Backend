@@ -16,7 +16,6 @@ permissions:
 
 env:
   CONTAINER: rto-api
-  ENV_FILE: /home/${{ vars.VPS_USER || 'ubuntu' }}/bhavesh-rto-backend/.env
 
 jobs:
   build:
@@ -28,61 +27,183 @@ jobs:
     outputs:
       image: ${{ steps.vars.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out source
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci --no-audit --no-fund
-      - run: npm test
-      - run: npm run build
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
 
-      - name: Image name
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build TypeScript
+        run: npm run build
+
+      - name: Resolve image tags
         id: vars
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rto-api:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rto-api"
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "image=${repo}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v3
+      - name: Generate image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.vars.outputs.repo }}
+          tags: |
+            type=sha,prefix=sha-,format=long
+            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+      - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.vars.outputs.image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           cache-from: type=gha
-          cache-to: type=gha,mode=min
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=min' || '' }}
 
   deploy:
-    name: Deploy
+    name: Deploy to VPS
     if: github.event_name != 'pull_request'
     needs: build
     concurrency:
       group: ${{ github.workflow }}-deploy
       cancel-in-progress: false
-    runs-on: [self-hosted, vps]          # runner installed on your VPS
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
     steps:
-      - name: Pull and restart
+      - name: Deploy container via SSH
         env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/bhavesh-rto-backend' }}
+          GHCR_HAS_PAT: ${{ secrets.GHCR_TOKEN != '' }}
+          GHCR_USERNAME: ${{ secrets.GHCR_TOKEN != '' && (secrets.GHCR_USERNAME || github.repository_owner) || github.actor }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
           IMAGE: ${{ needs.build.outputs.image }}
+          CONTAINER: ${{ env.CONTAINER }}
         run: |
           set -euo pipefail
-          [ -f "$ENV_FILE" ] || { echo "Missing $ENV_FILE" >&2; exit 1; }
 
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker pull "$IMAGE"
-          docker logout ghcr.io
+          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY; do
+            if [ -z "${!req}" ]; then
+              echo "Missing required secret: $req" >&2
+              exit 1
+            fi
+          done
+
+          install -m 700 -d "$HOME/.ssh"
+          trap 'rm -f "$HOME/.ssh/id_deploy"' EXIT
+          python3 - <<'PY' > "$HOME/.ssh/id_deploy"
+          import base64, os, re, sys, textwrap
+
+          raw = os.environ.get('SERVER_SSH_KEY', '').replace('\r', '').strip()
+          if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+              raw = raw[1:-1].strip()
+          if '\\n' in raw and '\n' not in raw:
+              raw = raw.replace('\\n', '\n')
+          if 'PRIVATE KEY' not in raw:
+              try:
+                  decoded = base64.b64decode(re.sub(r'\s+', '', raw), validate=True).decode('utf-8', 'strict')
+                  if 'PRIVATE KEY' in decoded:
+                      raw = decoded.replace('\r', '').strip()
+              except Exception:
+                  pass
+          m = re.match(r'^(-----BEGIN [A-Z0-9 ]+-----)\s*(.*?)\s*(-----END [A-Z0-9 ]+-----)$', raw, re.S)
+          if m and ':' not in m.group(2) and (raw.count('\n') < 2 or any(len(line) > 80 for line in raw.splitlines())):
+              body = re.sub(r'\s+', '', m.group(2))
+              raw = f"{m.group(1)}\n" + "\n".join(textwrap.wrap(body, 70)) + f"\n{m.group(3)}"
+          else:
+              raw = "\n".join(line.strip() for line in raw.splitlines())
+          sys.stdout.write(raw + "\n")
+          PY
+          chmod 600 "$HOME/.ssh/id_deploy"
+
+          if ! key_err="$(ssh-keygen -y -P "" -f "$HOME/.ssh/id_deploy" 2>&1 >/dev/null)"; then
+            echo "Invalid SERVER_SSH_KEY: $key_err" >&2
+            exit 1
+          fi
+
+          SSH_OPTS=(
+            -i "$HOME/.ssh/id_deploy"
+            -p "$SERVER_PORT"
+            -o BatchMode=yes
+            -o ConnectTimeout=15
+            -o StrictHostKeyChecking=accept-new
+          )
+
+          {
+            printf 'DEPLOY_PATH=%q CONTAINER=%q GHCR_USERNAME=%q GHCR_TOKEN=%q GHCR_HAS_PAT=%q IMAGE=%q\n' \
+              "$DEPLOY_PATH" \
+              "$CONTAINER" \
+              "$(printf '%s' "$GHCR_USERNAME" | tr -d '\r\n')" \
+              "$(printf '%s' "$GHCR_TOKEN" | tr -d '\r\n')" \
+              "$GHCR_HAS_PAT" \
+              "$IMAGE"
+            cat <<'REMOTE_SCRIPT'
+          set -euo pipefail
+
+          TARGET_DIR="${DEPLOY_PATH/#\~/$HOME}"
+          ENV_FILE="$TARGET_DIR/.env"
+          [ -f "$ENV_FILE" ] || { echo "Missing $ENV_FILE on server" >&2; exit 1; }
+
+          DOCKER_CONFIG="$(mktemp -d)"
+          export DOCKER_CONFIG
+          LOGGED_IN=0
+          cleanup() {
+            if [ "$LOGGED_IN" = "1" ]; then
+              docker logout ghcr.io >/dev/null 2>&1 || true
+            fi
+            rm -rf "$DOCKER_CONFIG"
+          }
+          trap cleanup EXIT
+
+          if [ -n "${GHCR_TOKEN:-}" ]; then
+            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+            LOGGED_IN=1
+          fi
+
+          if ! docker pull "$IMAGE"; then
+            if [ "$GHCR_HAS_PAT" != "true" ] && [ "$LOGGED_IN" = "1" ]; then
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              LOGGED_IN=0
+              if ! docker pull "$IMAGE"; then
+                echo "GHCR pull failed for $IMAGE. Add GHCR_TOKEN (Classic PAT with read:packages) or make the package Public." >&2
+                exit 1
+              fi
+            else
+              echo "GHCR pull failed for $IMAGE. Check GHCR_TOKEN (Classic PAT with read:packages) or package visibility." >&2
+              exit 1
+            fi
+          fi
 
           PREV_CONTAINER="${CONTAINER}-prev"
           HAD_PREV=0
@@ -120,15 +241,19 @@ jobs:
             rest="${state#*|}"
             restarts="${rest%%|*}"
             health="${rest#*|}"
-            if [ "$health" = healthy ]; then
+            if [ "$health" = "healthy" ]; then
               [ "$HAD_PREV" = "1" ] && docker rm -f "$PREV_CONTAINER" >/dev/null 2>&1 || true
-              docker image prune -f >/dev/null
+              docker image prune -f >/dev/null 2>&1 || true
               exit 0
             fi
-            if [ "$health" = unhealthy ] || [ "$status" = exited ] || [ "$status" = dead ] || [ "${restarts:-0}" -ge 2 ]; then
+            if [ "$health" = "unhealthy" ] || [ "$status" = "exited" ] || [ "$status" = "dead" ] || [ "${restarts:-0}" -ge 2 ]; then
               break
             fi
             sleep 2
           done
+
+          echo "Container failed health check; rolling back." >&2
           rollback
           exit 1
+          REMOTE_SCRIPT
+          } | ssh "${SSH_OPTS[@]}" "$SERVER_USER@$SERVER_HOST" 'bash -s'
