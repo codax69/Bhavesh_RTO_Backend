@@ -113,7 +113,9 @@ jobs:
           fi
 
           for i in $(seq 1 45); do
-            state="$(docker inspect -f '{{.State.Status}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$CONTAINER")"
+            if ! state="$(docker inspect -f '{{.State.Status}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$CONTAINER")"; then
+              break
+            fi
             status="${state%%|*}"
             rest="${state#*|}"
             restarts="${rest%%|*}"
