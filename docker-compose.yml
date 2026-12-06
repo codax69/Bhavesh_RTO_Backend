@@ -1,0 +1,16 @@
+services:
+  backend:
+    image: ${GHCR_IMAGE:-ghcr.io/codax69/rto-api}:${IMAGE_TAG:-latest}
+    container_name: rto-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "0.0.0.0:5000:5000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

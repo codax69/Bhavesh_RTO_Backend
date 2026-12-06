@@ -14,9 +14,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CONTAINER: rto-api
-
 jobs:
   build:
     name: Test and build image
@@ -25,7 +22,7 @@ jobs:
       contents: read
       packages: write
     outputs:
-      image: ${{ steps.vars.outputs.image }}
+      image_name: ${{ steps.vars.outputs.repo }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -53,7 +50,6 @@ jobs:
         run: |
           repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rto-api"
           echo "repo=${repo}" >> "$GITHUB_OUTPUT"
-          echo "image=${repo}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -65,7 +61,7 @@ jobs:
           images: ${{ steps.vars.outputs.repo }}
           tags: |
             type=sha,prefix=sha-,format=long
-            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
@@ -87,7 +83,7 @@ jobs:
           cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=min' || '' }}
 
   deploy:
-    name: Deploy to VPS
+    name: Deploy Compose to Server
     if: github.event_name != 'pull_request'
     needs: build
     concurrency:
@@ -98,23 +94,26 @@ jobs:
       contents: read
       packages: read
     steps:
-      - name: Deploy container via SSH
+      - name: Checkout docker-compose.yml
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: docker-compose.yml
+
+      - name: Copy docker-compose.yml and deploy from GHCR
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
           SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
-          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/bhavesh-rto-backend' }}
           GHCR_HAS_PAT: ${{ secrets.GHCR_TOKEN != '' }}
           GHCR_USERNAME: ${{ secrets.GHCR_TOKEN != '' && (secrets.GHCR_USERNAME || github.repository_owner) || github.actor }}
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
-          IMAGE: ${{ needs.build.outputs.image }}
-          CONTAINER: ${{ env.CONTAINER }}
+          GHCR_IMAGE: ${{ needs.build.outputs.image_name }}
         run: |
           set -euo pipefail
 
-          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_KNOWN_HOSTS; do
+          for req in SERVER_HOST SERVER_USER SERVER_SSH_KEY; do
             if [ -z "${!req}" ]; then
               echo "Missing required secret: $req" >&2
               exit 1
@@ -122,146 +121,99 @@ jobs:
           done
 
           install -m 700 -d "$HOME/.ssh"
-          trap 'rm -f "$HOME/.ssh/id_deploy" "$HOME/.ssh/known_hosts"' EXIT
-          printf '%s\n' "$SERVER_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/known_hosts"
-          if ! grep -q '[^[:space:]]' "$HOME/.ssh/known_hosts"; then
-            echo "Invalid SERVER_KNOWN_HOSTS: must contain at least one host key entry." >&2
-            exit 1
-          fi
-          python3 - <<'PY' > "$HOME/.ssh/id_deploy"
-          import base64, os, re, sys, textwrap
-
-          raw = os.environ.get('SERVER_SSH_KEY', '').replace('\r', '').strip()
-          if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
-              raw = raw[1:-1].strip()
-          if '\\n' in raw and '\n' not in raw:
-              raw = raw.replace('\\n', '\n')
-          if 'PRIVATE KEY' not in raw:
-              try:
-                  decoded = base64.b64decode(re.sub(r'\s+', '', raw), validate=True).decode('utf-8', 'strict')
-                  if 'PRIVATE KEY' in decoded:
-                      raw = decoded.replace('\r', '').strip()
-              except Exception:
-                  pass
-          m = re.match(r'^(-----BEGIN [A-Z0-9 ]+-----)\s*(.*?)\s*(-----END [A-Z0-9 ]+-----)$', raw, re.S)
-          if m and ':' not in m.group(2) and (raw.count('\n') < 2 or any(len(line) > 80 for line in raw.splitlines())):
-              body = re.sub(r'\s+', '', m.group(2))
-              raw = f"{m.group(1)}\n" + "\n".join(textwrap.wrap(body, 70)) + f"\n{m.group(3)}"
-          else:
-              raw = "\n".join(line.strip() for line in raw.splitlines())
-          sys.stdout.write(raw + "\n")
-          PY
+          printf '%s\n' "$SERVER_SSH_KEY" > "$HOME/.ssh/id_deploy"
           chmod 600 "$HOME/.ssh/id_deploy"
+          trap 'rm -f "$HOME/.ssh/id_deploy"' EXIT
 
-          if ! key_err="$(ssh-keygen -y -P "" -f "$HOME/.ssh/id_deploy" 2>&1 >/dev/null)"; then
-            echo "Invalid SERVER_SSH_KEY: $key_err" >&2
-            exit 1
-          fi
+          SSH_OPTS=(-i "$HOME/.ssh/id_deploy" -p "$SERVER_PORT" -o StrictHostKeyChecking=accept-new)
+          SCP_OPTS=(-i "$HOME/.ssh/id_deploy" -P "$SERVER_PORT" -o StrictHostKeyChecking=accept-new)
 
-          SSH_OPTS=(
-            -i "$HOME/.ssh/id_deploy"
-            -p "$SERVER_PORT"
-            -o BatchMode=yes
-            -o ConnectTimeout=15
-            -o StrictHostKeyChecking=yes
-            -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
+          REMOTE_DIR=$(
+            {
+              printf 'DEPLOY_PATH=%q\n' "$DEPLOY_PATH"
+              cat <<'EOF'
+          set -euo pipefail
+          TARGET_DIR="${DEPLOY_PATH/#\~/$HOME}"
+          mkdir -p "$TARGET_DIR" 2>/dev/null || sudo -n mkdir -p "$TARGET_DIR"
+          cd "$TARGET_DIR"
+          pwd
+          EOF
+            } | ssh "${SSH_OPTS[@]}" "$SERVER_USER@$SERVER_HOST" 'bash -s'
           )
 
+          # Upload ONLY docker-compose.yml via temp path so root-owned target perms don't block scp.
+          TMP_COMPOSE=$(ssh "${SSH_OPTS[@]}" "$SERVER_USER@$SERVER_HOST" 'mktemp /tmp/docker-compose.XXXXXX.yml')
+          scp "${SCP_OPTS[@]}" docker-compose.yml "$SERVER_USER@$SERVER_HOST:$TMP_COMPOSE"
+
+          # Place docker-compose.yml, pull prebuilt image from GHCR, and recreate container.
           {
-            printf 'DEPLOY_PATH=%q CONTAINER=%q GHCR_USERNAME=%q GHCR_TOKEN=%q GHCR_HAS_PAT=%q IMAGE=%q\n' \
-              "$DEPLOY_PATH" \
-              "$CONTAINER" \
-              "$(printf '%s' "$GHCR_USERNAME" | tr -d '\r\n')" \
-              "$(printf '%s' "$GHCR_TOKEN" | tr -d '\r\n')" \
-              "$GHCR_HAS_PAT" \
-              "$IMAGE"
-            cat <<'REMOTE_SCRIPT'
+            printf 'export GHCR_IMAGE=%q GHCR_USERNAME=%q GHCR_TOKEN=%q GHCR_HAS_PAT=%q REMOTE_DIR=%q TMP_COMPOSE=%q\n' \
+              "$GHCR_IMAGE" "$(printf '%s' "$GHCR_USERNAME" | tr -d '\r\n')" "$(printf '%s' "$GHCR_TOKEN" | tr -d '\r\n')" "$GHCR_HAS_PAT" "$REMOTE_DIR" "$TMP_COMPOSE"
+            cat <<'EOF'
           set -euo pipefail
-
-          TARGET_DIR="${DEPLOY_PATH/#\~/$HOME}"
-          ENV_FILE="$TARGET_DIR/.env"
-          [ -f "$ENV_FILE" ] || { echo "Missing $ENV_FILE on server" >&2; exit 1; }
-
-          DOCKER_CONFIG="$(mktemp -d)"
-          export DOCKER_CONFIG
           LOGGED_IN=0
           cleanup() {
+            rm -f "$TMP_COMPOSE"
             if [ "$LOGGED_IN" = "1" ]; then
               docker logout ghcr.io >/dev/null 2>&1 || true
             fi
-            rm -rf "$DOCKER_CONFIG"
           }
           trap cleanup EXIT
+
+          if [ -w "$REMOTE_DIR" ] && { [ ! -e "$REMOTE_DIR/docker-compose.yml" ] || [ -w "$REMOTE_DIR/docker-compose.yml" ]; }; then
+            mv -f "$TMP_COMPOSE" "$REMOTE_DIR/docker-compose.yml"
+            chmod 644 "$REMOTE_DIR/docker-compose.yml"
+          elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo -n install -o "$(id -u)" -g "$(id -g)" -m 644 "$TMP_COMPOSE" "$REMOTE_DIR/docker-compose.yml"
+            sudo -n chown "$(id -u):$(id -g)" "$REMOTE_DIR"
+          else
+            echo "Permission denied writing $REMOTE_DIR/docker-compose.yml. Run on server: sudo chown -R $(id -un):$(id -gn) $REMOTE_DIR" >&2
+            exit 1
+          fi
+
+          cd "$REMOTE_DIR"
+
+          if [ "$GHCR_HAS_PAT" = "true" ]; then
+            echo "Authenticating to ghcr.io using GHCR_TOKEN secret (user: $GHCR_USERNAME)"
+          else
+            echo "GHCR_TOKEN secret not set; trying GITHUB_TOKEN fallback for ghcr.io pull"
+          fi
 
           if [ -n "${GHCR_TOKEN:-}" ]; then
             printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
             LOGGED_IN=1
           fi
 
-          if ! docker pull "$IMAGE"; then
-            if [ "$GHCR_HAS_PAT" != "true" ] && [ "$LOGGED_IN" = "1" ]; then
+          echo "Pulling ${GHCR_IMAGE}:latest"
+          if ! GHCR_IMAGE="$GHCR_IMAGE" IMAGE_TAG="latest" docker compose pull; then
+            if [ "$GHCR_HAS_PAT" != "true" ]; then
               docker logout ghcr.io >/dev/null 2>&1 || true
               LOGGED_IN=0
-              if ! docker pull "$IMAGE"; then
-                echo "GHCR pull failed for $IMAGE. Add GHCR_TOKEN (Classic PAT with read:packages) or make the package Public." >&2
+              if ! GHCR_IMAGE="$GHCR_IMAGE" IMAGE_TAG="latest" docker compose pull; then
+                echo "GHCR pull denied. Either add a Classic PAT secret GHCR_TOKEN (scopes: read:packages, plus repo if private repo) + GHCR_USERNAME, or set the GitHub package visibility to Public." >&2
                 exit 1
               fi
             else
-              echo "GHCR pull failed for $IMAGE. Check GHCR_TOKEN (Classic PAT with read:packages) or package visibility." >&2
+              case "$GHCR_TOKEN" in
+                github_pat_*)
+                  echo "Error: GHCR_TOKEN is a Fine-Grained PAT (github_pat_*). GHCR requires a Classic PAT (ghp_*) with read:packages scope." >&2
+                  ;;
+              esac
+              GHCR_REPO="${GHCR_IMAGE#ghcr.io/}"
+              GH_USER_TMP=$(mktemp /tmp/gh_user.XXXXXX.json)
+              API_HEADERS=$(printf 'header = "Authorization: Bearer %s"\n' "$GHCR_TOKEN" | curl -sS -D - -o "$GH_USER_TMP" -K - https://api.github.com/user || true)
+              OAUTH_SCOPES=$(printf '%s\n' "$API_HEADERS" | tr -d '\r' | grep -i '^x-oauth-scopes:' || true)
+              TOKEN_LOGIN=$(grep -o '"login"[[:space:]]*:[[:space:]]*"[^"]*"' "$GH_USER_TMP" 2>/dev/null | head -n1 || true)
+              rm -f "$GH_USER_TMP"
+              GHCR_ERR=$(printf 'user = "%s:%s"\n' "$GHCR_USERNAME" "$GHCR_TOKEN" | curl -sS -K - "https://ghcr.io/token?service=ghcr.io&scope=repository:${GHCR_REPO}:pull" | grep -o '"errors":\[[^]]*\]' || true)
+              echo "Token debug -> ${TOKEN_LOGIN:-login:unknown} | ${OAUTH_SCOPES:-no x-oauth-scopes header (fine-grained or invalid token)} | repo=$GHCR_REPO | ${GHCR_ERR:-ghcr:ok}" >&2
+              echo "GHCR pull denied with GHCR_TOKEN. Verify GHCR_TOKEN is a Classic PAT (Tokens classic) with read:packages (and repo if private repo), or set the GitHub package visibility to Public." >&2
               exit 1
             fi
           fi
 
-          PREV_CONTAINER="${CONTAINER}-prev"
-          HAD_PREV=0
-          PREV_RUNNING=false
-          docker rm -f "$PREV_CONTAINER" >/dev/null 2>&1 || true
-          if docker inspect "$CONTAINER" >/dev/null 2>&1; then
-            HAD_PREV=1
-            PREV_RUNNING="$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo false)"
-            docker stop "$CONTAINER" >/dev/null 2>&1 || true
-            docker rename "$CONTAINER" "$PREV_CONTAINER"
-          fi
-
-          rollback() {
-            docker logs "$CONTAINER" >&2 || true
-            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-            if [ "$HAD_PREV" = "1" ]; then
-              docker rename "$PREV_CONTAINER" "$CONTAINER" >/dev/null 2>&1 || true
-              if [ "$PREV_RUNNING" = "true" ]; then
-                docker start "$CONTAINER" >/dev/null 2>&1 || true
-              fi
-            fi
-          }
-
-          if ! docker run -d --name "$CONTAINER" --restart unless-stopped \
-            --env-file "$ENV_FILE" -p 5000:5000 "$IMAGE"; then
-            rollback
-            exit 1
-          fi
-
-          for i in $(seq 1 45); do
-            if ! state="$(docker inspect -f '{{.State.Status}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$CONTAINER")"; then
-              break
-            fi
-            status="${state%%|*}"
-            rest="${state#*|}"
-            restarts="${rest%%|*}"
-            health="${rest#*|}"
-            if [ "$health" = "healthy" ]; then
-              [ "$HAD_PREV" = "1" ] && docker rm -f "$PREV_CONTAINER" >/dev/null 2>&1 || true
-              docker image prune -f >/dev/null 2>&1 || true
-              exit 0
-            fi
-            if [ "$health" = "unhealthy" ] || [ "$status" = "exited" ] || [ "$status" = "dead" ] || [ "${restarts:-0}" -ge 2 ]; then
-              break
-            fi
-            sleep 2
-          done
-
-          echo "Container failed health check; rolling back." >&2
-          rollback
-          exit 1
-          REMOTE_SCRIPT
+          GHCR_IMAGE="$GHCR_IMAGE" IMAGE_TAG="latest" docker compose up -d --remove-orphans
+          docker image prune -f
+          docker compose ps
+          EOF
           } | ssh "${SSH_OPTS[@]}" "$SERVER_USER@$SERVER_HOST" 'bash -s'
