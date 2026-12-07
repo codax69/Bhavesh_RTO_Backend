@@ -1,6 +1,7 @@
 import { env } from '../config/env.js';
 import { connectDatabase, disconnectDatabase } from '../db/connect.js';
-import { Admin, ensureAdminCollectionReady } from '../models/Admin.js';
+import { Admin } from '../models/Admin.js';
+import { withAdminCapacityReservation } from '../modules/auth/adminCapacity.js';
 import { hashPassword, passwordErrors } from '../modules/auth/password.js';
 
 /**
@@ -25,7 +26,6 @@ async function main(): Promise<void> {
   }
 
   await connectDatabase();
-  await ensureAdminCollectionReady();
 
   const normalizedEmail = email.trim().toLowerCase();
   const duplicate = await Admin.findOne({ email: normalizedEmail });
@@ -35,17 +35,8 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const count = await Admin.countDocuments({});
-  if (count >= env.MAX_ADMIN_ACCOUNTS) {
-    console.log(
-      `Admin limit reached (${count}/${env.MAX_ADMIN_ACCOUNTS}). Increase MAX_ADMIN_ACCOUNTS in .env to add more.`,
-    );
-    await disconnectDatabase();
-    process.exit(1);
-  }
-
-  try {
-    const admin = await Admin.create({
+  const created = await withAdminCapacityReservation(async () => {
+    return Admin.create({
       name,
       email: normalizedEmail,
       password: await hashPassword(password),
@@ -54,20 +45,26 @@ async function main(): Promise<void> {
       isStaff: true,
       isSuperuser: true,
     });
-    console.log(`Created verified admin ${admin.email} (${admin._id}) [${count + 1}/${env.MAX_ADMIN_ACCOUNTS}].`);
-  } catch (error) {
-    if ((error as { code?: number })?.code === 11000) {
-      console.error(`An admin with email ${normalizedEmail} already exists.`);
-      await disconnectDatabase();
-      process.exit(1);
-    }
-    throw error;
+  });
+  if (!created) {
+    const count = await Admin.countDocuments({});
+    console.log(
+      `Admin limit reached (${count}/${env.MAX_ADMIN_ACCOUNTS}). Increase MAX_ADMIN_ACCOUNTS in .env to add more.`,
+    );
+    await disconnectDatabase();
+    process.exit(1);
   }
 
+  console.log(`Created verified admin ${created.email} (${created._id}).`);
   await disconnectDatabase();
 }
 
-main().catch((error) => {
-  console.error(error);
+main().catch(async (error) => {
+  if ((error as { code?: number })?.code === 11000) {
+    console.error('An admin with that email already exists.');
+  } else {
+    console.error(error);
+  }
+  await disconnectDatabase().catch(() => undefined);
   process.exit(1);
 });

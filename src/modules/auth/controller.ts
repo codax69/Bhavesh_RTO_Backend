@@ -114,10 +114,7 @@ async function handleSignupAvailability(
 }
 
 export const signup = asyncHandler(async (req: Request, res: Response) => {
-  const alreadyExistsMessage =
-    env.MAX_ADMIN_ACCOUNTS === 1
-      ? 'An admin account already exists. Signup is permanently disabled.'
-      : `Maximum admin accounts (${env.MAX_ADMIN_ACCOUNTS}) reached. Signup is disabled.`;
+  const alreadyExistsMessage = 'An admin account already exists. Signup is disabled.';
   const retriedAdmin = await handleSignupAvailability(
     req.body.email,
     req.body.password,
@@ -141,6 +138,7 @@ export const signup = asyncHandler(async (req: Request, res: Response) => {
       isStaff: true,
     },
     alreadyExistsMessage,
+    1,
   );
 
   try {

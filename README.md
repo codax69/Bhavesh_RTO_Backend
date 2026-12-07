@@ -104,11 +104,11 @@ your firewall or reverse proxy accordingly. The workflow falls back to
 `GITHUB_TOKEN` (and unauthenticated pull for public packages) when `GHCR_TOKEN`
 is unset.
 
-### 4. Create the single admin
+### 4. Create the initial staff admin
 
-The signup flow (`POST /api/auth/register`) sends a verification email and is
-disabled as soon as one admin exists. For a fresh Atlas database without SMTP
-configured, seed a verified admin directly:
+The legacy `POST /api/auth/signup` endpoint is public bootstrap and can create
+only the first staff admin, regardless of `MAX_ADMIN_ACCOUNTS`. For a fresh
+Atlas database without SMTP configured, seed a verified staff admin directly:
 
 ```bash
 npm run seed:admin -- "Bhavesh Solanki" admin@example.com "your-strong-password"
@@ -164,8 +164,8 @@ business response follows `{ success, message?, data?, errors? }`.
 | --- | --- | --- |
 | GET | `/api/health` | Flat `{ status, timestamp }` health check |
 | GET | `/api/auth/admin-exists` | Whether the single admin exists |
-| POST | `/api/auth/signup` | Legacy one-time setup (no verification email) |
-| POST | `/api/auth/register` | One-time admin registration |
+| POST | `/api/auth/signup` | Legacy first-staff-admin bootstrap (sends verification email) |
+| POST | `/api/auth/register` | Create an account while admin capacity remains |
 | POST | `/api/auth/login` | Step 1: credentials → email OTP |
 | POST | `/api/auth/login/verify-otp` | Step 2: OTP → session |
 | POST | `/api/auth/logout` | Destroy session |
@@ -259,8 +259,11 @@ password before running it; the seeder does not use a built-in password.
 
 ## Data collections
 
-`admins`, `customers`, `payments`, `manual_receipts`, `remarks`,
-`message_logs`, `counters`, and `sessions` (managed by `connect-mongo`).
+`admins`, `admin_capacity`, `customers`, `payments`, `manual_receipts`,
+`remarks`, `message_logs`, `counters`, and `sessions` (managed by
+`connect-mongo`). If you restore a backup or manually delete documents from
+`admins`, reset or delete the `_id: "admin_accounts"` document in
+`admin_capacity` so the capacity counter stays in sync.
 
 ## Differences from the Django backend
 

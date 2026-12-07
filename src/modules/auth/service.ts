@@ -1,7 +1,8 @@
 import { env } from '../../config/env.js';
-import { Admin, ensureAdminCollectionReady, type IAdmin } from '../../models/Admin.js';
+import { Admin, type IAdmin } from '../../models/Admin.js';
 import { ApiError } from '../../utils/errors.js';
 import { isoDateTime } from '../../utils/dates.js';
+import { withAdminCapacityReservation } from './adminCapacity.js';
 import { hashLoginOtp, generateLoginOtp, makePasswordResetToken, makeVerificationToken, uidFor } from './tokens.js';
 import { sendMail } from './mailer.js';
 
@@ -42,29 +43,25 @@ interface CreateAdminInput {
 export async function createAdmin(
   input: CreateAdminInput,
   alreadyExistsMessage = 'Maximum number of admin accounts reached.',
+  maxAccounts = env.MAX_ADMIN_ACCOUNTS,
 ): Promise<IAdmin> {
   const { hashPassword } = await import('./password.js');
   const password = await hashPassword(input.password);
-  await ensureAdminCollectionReady();
-  if ((await adminCount()) >= env.MAX_ADMIN_ACCOUNTS) {
-    throw new ApiError(403, alreadyExistsMessage);
-  }
   try {
-    const created = await Admin.create({
-      name: input.name,
-      email: input.email.toLowerCase(),
-      password,
-      isVerified: input.isVerified,
-      isStaff: input.isStaff,
-      isActive: true,
-      isSuperuser: false,
-    });
-    const allowed = await Admin.find({}, { _id: 1 })
-      .sort({ createdAt: 1, _id: 1 })
-      .limit(env.MAX_ADMIN_ACCOUNTS)
-      .lean<Array<{ _id: string }>>();
-    if (!allowed.some((doc) => doc._id === created._id)) {
-      await Admin.deleteOne({ _id: created._id });
+    const created = await withAdminCapacityReservation(
+      () =>
+        Admin.create({
+          name: input.name,
+          email: input.email.toLowerCase(),
+          password,
+          isVerified: input.isVerified,
+          isStaff: input.isStaff,
+          isActive: true,
+          isSuperuser: false,
+        }),
+      maxAccounts,
+    );
+    if (!created) {
       throw new ApiError(403, alreadyExistsMessage);
     }
     return created.toObject() as IAdmin;

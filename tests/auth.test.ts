@@ -9,6 +9,7 @@ process.env.SECRET_KEY ||= 'unit-test-secret-key-at-least-16-chars';
 process.env.SESSION_SECRET ||= 'unit-test-session-secret-at-least-16-chars';
 
 const tokens = await import('../src/modules/auth/tokens.js');
+const { runWithAdminCapacityReservation } = await import('../src/modules/auth/adminCapacity.js');
 
 describe('password hashing and validation', () => {
   it('hashes and verifies passwords including >72-byte passwords', async () => {
@@ -51,6 +52,32 @@ describe('auth tokens and OTP helpers', () => {
     const uid = tokens.uidFor(admin._id);
     assert.equal(tokens.idFromUid(uid), admin._id);
     assert.equal(tokens.idFromUid('not-a-uuid'), null);
+  });
+
+  describe('admin capacity reservations', () => {
+    it('releases capacity after a failed create and retains it after success', async () => {
+      let reservations = 0;
+      const reserve = async () => {
+        if (reservations >= 1) return null;
+        reservations += 1;
+        return async () => {
+          reservations -= 1;
+        };
+      };
+
+      await assert.rejects(
+        runWithAdminCapacityReservation(reserve, async () => {
+          throw new Error('insert failed');
+        }),
+        /insert failed/,
+      );
+      assert.equal(reservations, 0);
+
+      assert.equal(await runWithAdminCapacityReservation(reserve, async () => 'created'), 'created');
+      assert.equal(reservations, 1);
+      assert.equal(await runWithAdminCapacityReservation(reserve, async () => 'blocked'), null);
+      assert.equal(reservations, 1);
+    });
   });
 
   it('validates email verification and password reset tokens', () => {

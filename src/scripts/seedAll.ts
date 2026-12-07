@@ -9,12 +9,13 @@ import {
 import { connectDatabase, disconnectDatabase } from '../db/connect.js';
 import { env } from '../config/env.js';
 import { withOptionalTransaction } from '../db/transaction.js';
-import { Admin, ensureAdminCollectionReady } from '../models/Admin.js';
+import { Admin } from '../models/Admin.js';
 import { Customer } from '../models/Customer.js';
 import { ManualReceipt } from '../models/ManualReceipt.js';
 import { MessageLog } from '../models/MessageLog.js';
 import { Payment } from '../models/Payment.js';
 import { Remark } from '../models/Remark.js';
+import { withAdminCapacityReservation } from '../modules/auth/adminCapacity.js';
 import { hashPassword } from '../modules/auth/password.js';
 import { recomputeAmountPaid } from '../modules/customers/service.js';
 import { nextManualReceiptNumber, nextPaymentReceiptNumber } from '../modules/payments/ids.js';
@@ -66,30 +67,32 @@ function pick<T>(arr: readonly T[], index: number): T {
 }
 
 async function seedAdmin(): Promise<void> {
-  await ensureAdminCollectionReady();
   const existing = await Admin.findOne({ email: 'admin@bhaveshrto.local' });
   if (existing) {
     console.log(`[seed] Admin already exists: ${existing.email}`);
     return;
   }
-  const count = await Admin.countDocuments({});
-  if (count >= env.MAX_ADMIN_ACCOUNTS) {
-    console.log(`[seed] Admin limit reached (${count}/${env.MAX_ADMIN_ACCOUNTS}); skipping default admin.`);
-    return;
-  }
   if (!env.SEED_ADMIN_PASSWORD) {
     throw new Error('Set SEED_ADMIN_PASSWORD before seeding a verified admin.');
   }
+  const seedPassword = env.SEED_ADMIN_PASSWORD;
   try {
-    const admin = await Admin.create({
-      name: 'Bhavesh Solanki',
-      email: 'admin@bhaveshrto.local',
-      password: await hashPassword(env.SEED_ADMIN_PASSWORD),
-      isVerified: true,
-      isActive: true,
-      isStaff: true,
-      isSuperuser: true,
-    });
+    const admin = await withAdminCapacityReservation(async () =>
+      Admin.create({
+        name: 'Bhavesh Solanki',
+        email: 'admin@bhaveshrto.local',
+        password: await hashPassword(seedPassword),
+        isVerified: true,
+        isActive: true,
+        isStaff: true,
+        isSuperuser: true,
+      }),
+    );
+    if (!admin) {
+      const count = await Admin.countDocuments({});
+      console.log(`[seed] Admin limit reached (${count}/${env.MAX_ADMIN_ACCOUNTS}); skipping default admin.`);
+      return;
+    }
     console.log(`[seed] Created verified admin: ${admin.email}`);
   } catch (error) {
     if ((error as { code?: number })?.code === 11000) {
