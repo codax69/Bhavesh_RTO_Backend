@@ -38,7 +38,7 @@ USER 10001:10001
 
 EXPOSE 5000
 
-HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30m --timeout=3s --start-period=15s --retries=3 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-5000}/api/health" || exit 1
 
 CMD ["./node_modules/.bin/pm2-runtime", "ecosystem.config.cjs", "--env", "production"]

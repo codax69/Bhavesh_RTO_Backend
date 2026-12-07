@@ -1,5 +1,5 @@
 import { env } from '../../config/env.js';
-import { Admin, type IAdmin } from '../../models/Admin.js';
+import { Admin, ensureAdminCollectionReady, type IAdmin } from '../../models/Admin.js';
 import { ApiError } from '../../utils/errors.js';
 import { isoDateTime } from '../../utils/dates.js';
 import { hashLoginOtp, generateLoginOtp, makePasswordResetToken, makeVerificationToken, uidFor } from './tokens.js';
@@ -15,8 +15,12 @@ export function serializeAdmin(admin: IAdmin) {
   };
 }
 
+export async function adminCount(): Promise<number> {
+  return Admin.countDocuments({});
+}
+
 export async function adminExists(): Promise<boolean> {
-  return (await Admin.exists({})) !== null;
+  return (await adminCount()) >= env.MAX_ADMIN_ACCOUNTS;
 }
 
 export async function findAdminByIdentifier(identifier: string): Promise<IAdmin | null> {
@@ -37,12 +41,12 @@ interface CreateAdminInput {
 
 export async function createAdmin(
   input: CreateAdminInput,
-  alreadyExistsMessage = 'An admin account already exists.',
+  alreadyExistsMessage = 'Maximum number of admin accounts reached.',
 ): Promise<IAdmin> {
   const { hashPassword } = await import('./password.js');
   const password = await hashPassword(input.password);
-  await Admin.init();
-  if (await adminExists()) {
+  await ensureAdminCollectionReady();
+  if ((await adminCount()) >= env.MAX_ADMIN_ACCOUNTS) {
     throw new ApiError(403, alreadyExistsMessage);
   }
   try {
@@ -55,10 +59,18 @@ export async function createAdmin(
       isActive: true,
       isSuperuser: false,
     });
+    const allowed = await Admin.find({}, { _id: 1 })
+      .sort({ createdAt: 1, _id: 1 })
+      .limit(env.MAX_ADMIN_ACCOUNTS)
+      .lean<Array<{ _id: string }>>();
+    if (!allowed.some((doc) => doc._id === created._id)) {
+      await Admin.deleteOne({ _id: created._id });
+      throw new ApiError(403, alreadyExistsMessage);
+    }
     return created.toObject() as IAdmin;
   } catch (error) {
     if ((error as { code?: number })?.code === 11000) {
-      throw new ApiError(403, alreadyExistsMessage);
+      throw new ApiError(409, 'An admin account with this email already exists.');
     }
     throw error;
   }

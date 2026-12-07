@@ -4,7 +4,6 @@ const { Schema, model, models } = mongoose;
 
 export interface IAdmin {
   _id: string;
-  singletonKey?: string;
   name: string;
   email: string;
   password: string;
@@ -22,15 +21,6 @@ export interface IAdmin {
 const adminSchema = new Schema<IAdmin>(
   {
     _id: { type: String, default: () => randomUUID() },
-    singletonKey: {
-      type: String,
-      required: true,
-      enum: ['singleton'],
-      default: 'singleton',
-      unique: true,
-      immutable: true,
-      select: false,
-    },
     name: { type: String, required: true, trim: true, maxlength: 100 },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
     // Hashed password. Supports bcrypt (new records) and Django's PBKDF2
@@ -51,3 +41,25 @@ const adminSchema = new Schema<IAdmin>(
 
 export const Admin: Model<IAdmin> =
   (models.Admin as Model<IAdmin>) || model<IAdmin>('Admin', adminSchema);
+
+let singletonIndexChecked = false;
+
+/**
+ * Initializes Admin indexes and drops any legacy `singletonKey_1` unique index
+ * left over from single-admin-only deployments.
+ */
+export async function ensureAdminCollectionReady(): Promise<void> {
+  await Admin.init();
+  if (singletonIndexChecked) return;
+  try {
+    if (await Admin.collection.indexExists('singletonKey_1')) {
+      await Admin.collection.dropIndex('singletonKey_1');
+    }
+  } catch (error) {
+    const code = (error as { code?: number })?.code;
+    if (code !== 26 && code !== 27) {
+      throw error;
+    }
+  }
+  singletonIndexChecked = true;
+}

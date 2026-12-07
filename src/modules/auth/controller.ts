@@ -1,11 +1,13 @@
 import type { Request, Response } from 'express';
 import { SESSION_COOKIE_NAME } from '../../config/constants.js';
+import { env } from '../../config/env.js';
 import { rotateCsrfToken } from '../../middleware/csrf.js';
 import { Admin, type IAdmin } from '../../models/Admin.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { ApiError } from '../../utils/errors.js';
 import { hashPassword, verifyPassword } from './password.js';
 import {
+  adminCount,
   adminExists,
   createAdmin,
   findAdminByIdentifier,
@@ -81,22 +83,53 @@ async function retryPendingVerificationIfMatching(
 }
 
 export const getAdminExists = asyncHandler(async (_req: Request, res: Response) => {
-  res.json({ success: true, exists: await adminExists() });
+  const count = await adminCount();
+  res.json({
+    success: true,
+    exists: count >= env.MAX_ADMIN_ACCOUNTS,
+    count,
+    max: env.MAX_ADMIN_ACCOUNTS,
+  });
 });
 
-export const signup = asyncHandler(async (req: Request, res: Response) => {
-  const alreadyExistsMessage = 'An admin account already exists. Signup is permanently disabled.';
-  const existing = await Admin.findOne({}).lean<IAdmin>();
-  if (existing) {
-    if (await retryPendingVerificationIfMatching(existing, req.body.email, req.body.password)) {
-      res.status(200).json({
-        success: true,
-        message: 'Verification email sent. Please verify your email before logging in.',
-        adminId: existing._id,
-      });
-      return;
+async function handleSignupAvailability(
+  email: string,
+  password: string,
+  alreadyExistsMessage: string,
+): Promise<IAdmin | null> {
+  const existingByEmail = await findAdminByIdentifier(email);
+  if (existingByEmail) {
+    if (await retryPendingVerificationIfMatching(existingByEmail, email, password)) {
+      return existingByEmail;
     }
+    if (await adminExists()) {
+      throw new ApiError(403, alreadyExistsMessage);
+    }
+    throw new ApiError(409, 'An admin account with this email already exists.');
+  }
+  if (await adminExists()) {
     throw new ApiError(403, alreadyExistsMessage);
+  }
+  return null;
+}
+
+export const signup = asyncHandler(async (req: Request, res: Response) => {
+  const alreadyExistsMessage =
+    env.MAX_ADMIN_ACCOUNTS === 1
+      ? 'An admin account already exists. Signup is permanently disabled.'
+      : `Maximum admin accounts (${env.MAX_ADMIN_ACCOUNTS}) reached. Signup is disabled.`;
+  const retriedAdmin = await handleSignupAvailability(
+    req.body.email,
+    req.body.password,
+    alreadyExistsMessage,
+  );
+  if (retriedAdmin) {
+    res.status(200).json({
+      success: true,
+      message: 'Verification email sent. Please verify your email before logging in.',
+      adminId: retriedAdmin._id,
+    });
+    return;
   }
 
   const admin = await createAdmin(
@@ -131,18 +164,22 @@ export const signup = asyncHandler(async (req: Request, res: Response) => {
 
 export const register = asyncHandler(async (req: Request, res: Response) => {
   const alreadyExistsMessage =
-    'An admin account already exists. This system supports a single admin only. ' +
-    'Use the login page or contact your administrator.';
-  const existing = await Admin.findOne({}).lean<IAdmin>();
-  if (existing) {
-    if (await retryPendingVerificationIfMatching(existing, req.body.email, req.body.password)) {
-      res.status(200).json({
-        success: true,
-        message: 'Verification email sent. Please verify your email before logging in.',
-      });
-      return;
-    }
-    throw new ApiError(403, alreadyExistsMessage);
+    env.MAX_ADMIN_ACCOUNTS === 1
+      ? 'An admin account already exists. This system supports a single admin only. ' +
+        'Use the login page or contact your administrator.'
+      : `Maximum admin accounts (${env.MAX_ADMIN_ACCOUNTS}) reached. ` +
+        'Use the login page or contact your administrator.';
+  const retriedAdmin = await handleSignupAvailability(
+    req.body.email,
+    req.body.password,
+    alreadyExistsMessage,
+  );
+  if (retriedAdmin) {
+    res.status(200).json({
+      success: true,
+      message: 'Verification email sent. Please verify your email before logging in.',
+    });
+    return;
   }
 
   const admin = await createAdmin(

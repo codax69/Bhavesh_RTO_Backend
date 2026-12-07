@@ -9,7 +9,7 @@ import {
 import { connectDatabase, disconnectDatabase } from '../db/connect.js';
 import { env } from '../config/env.js';
 import { withOptionalTransaction } from '../db/transaction.js';
-import { Admin } from '../models/Admin.js';
+import { Admin, ensureAdminCollectionReady } from '../models/Admin.js';
 import { Customer } from '../models/Customer.js';
 import { ManualReceipt } from '../models/ManualReceipt.js';
 import { MessageLog } from '../models/MessageLog.js';
@@ -66,10 +66,15 @@ function pick<T>(arr: readonly T[], index: number): T {
 }
 
 async function seedAdmin(): Promise<void> {
-  await Admin.init();
-  const existing = await Admin.findOne({});
+  await ensureAdminCollectionReady();
+  const existing = await Admin.findOne({ email: 'admin@bhaveshrto.local' });
   if (existing) {
     console.log(`[seed] Admin already exists: ${existing.email}`);
+    return;
+  }
+  const count = await Admin.countDocuments({});
+  if (count >= env.MAX_ADMIN_ACCOUNTS) {
+    console.log(`[seed] Admin limit reached (${count}/${env.MAX_ADMIN_ACCOUNTS}); skipping default admin.`);
     return;
   }
   if (!env.SEED_ADMIN_PASSWORD) {

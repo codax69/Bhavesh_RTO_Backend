@@ -1,11 +1,12 @@
+import { env } from '../config/env.js';
 import { connectDatabase, disconnectDatabase } from '../db/connect.js';
-import { Admin } from '../models/Admin.js';
+import { Admin, ensureAdminCollectionReady } from '../models/Admin.js';
 import { hashPassword, passwordErrors } from '../modules/auth/password.js';
 
 /**
- * Creates the single verified admin without going through the signup flow.
- * Useful for a fresh MongoDB Atlas database (signup sends a verification
- * email, which needs SMTP configured). Usage:
+ * Creates a verified admin without going through the signup flow (up to
+ * `MAX_ADMIN_ACCOUNTS`, defaulting to 1). Useful for a fresh MongoDB Atlas
+ * database (signup sends a verification email, which needs SMTP configured).
  *
  *   npm run seed:admin -- "Bhavesh Solanki" admin@example.com 'strong-password'
  */
@@ -24,11 +25,21 @@ async function main(): Promise<void> {
   }
 
   await connectDatabase();
-  await Admin.init();
+  await ensureAdminCollectionReady();
 
-  const existing = await Admin.findOne({});
-  if (existing) {
-    console.log(`An admin already exists (${existing.email}). This system supports a single admin only.`);
+  const normalizedEmail = email.trim().toLowerCase();
+  const duplicate = await Admin.findOne({ email: normalizedEmail });
+  if (duplicate) {
+    console.log(`An admin with email ${duplicate.email} already exists.`);
+    await disconnectDatabase();
+    process.exit(1);
+  }
+
+  const count = await Admin.countDocuments({});
+  if (count >= env.MAX_ADMIN_ACCOUNTS) {
+    console.log(
+      `Admin limit reached (${count}/${env.MAX_ADMIN_ACCOUNTS}). Increase MAX_ADMIN_ACCOUNTS in .env to add more.`,
+    );
     await disconnectDatabase();
     process.exit(1);
   }
@@ -36,17 +47,17 @@ async function main(): Promise<void> {
   try {
     const admin = await Admin.create({
       name,
-      email: email.trim().toLowerCase(),
+      email: normalizedEmail,
       password: await hashPassword(password),
       isVerified: true,
       isActive: true,
       isStaff: true,
       isSuperuser: true,
     });
-    console.log(`Created verified admin ${admin.email} (${admin._id}).`);
+    console.log(`Created verified admin ${admin.email} (${admin._id}) [${count + 1}/${env.MAX_ADMIN_ACCOUNTS}].`);
   } catch (error) {
     if ((error as { code?: number })?.code === 11000) {
-      console.error('An admin already exists. This system supports a single admin only.');
+      console.error(`An admin with email ${normalizedEmail} already exists.`);
       await disconnectDatabase();
       process.exit(1);
     }

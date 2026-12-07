@@ -25,6 +25,7 @@ const envSchema = z.object({
   FRONTEND_ORIGIN: z.string().default('http://localhost:5173'),
   FRONTEND_URL: z.string().optional(),
   CORS_ALLOW_ALL: booleanFromEnv.default(false),
+  MAX_ADMIN_ACCOUNTS: z.coerce.number().int().min(1).default(1),
   SEED_ADMIN_PASSWORD: z.string().min(1).optional(),
 
   EMAIL_HOST: z.string().default('smtp.gmail.com'),
@@ -37,7 +38,7 @@ const envSchema = z.object({
   WHATSAPP_PROVIDER: z.enum(['auto', 'openwa', 'meta', 'stub']).default('auto'),
   WHATSAPP_API_TOKEN: z.string().default(''),
   WHATSAPP_PHONE_NUMBER_ID: z.string().default(''),
-  OPENWA_SERVER_URL: z.string().default('http://localhost:2785'),
+  OPENWA_SERVER_URL: z.string().default(''),
   OPENWA_SESSION_ID: z.string().default('default'),
   OPENWA_API_KEY: z.string().default(''),
 
