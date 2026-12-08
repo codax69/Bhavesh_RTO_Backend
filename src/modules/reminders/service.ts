@@ -1,14 +1,19 @@
 import { withCustomerLock } from '../../db/transaction.js';
 import { Customer } from '../../models/Customer.js';
 import { ManualReceipt } from '../../models/ManualReceipt.js';
-import { MessageLog, type IMessageLog } from '../../models/MessageLog.js';
+import { MessageLog } from '../../models/MessageLog.js';
 import { Payment } from '../../models/Payment.js';
 import { dec, money } from '../../utils/money.js';
 import { ApiError } from '../../utils/errors.js';
 import { dateOnly } from '../../utils/dates.js';
 import { slugifyFilename } from '../../utils/strings.js';
-import { effectiveEndDate } from '../customers/serializers.js';
-import { buildMessage } from './templates.js';
+import { isUuid } from '../../utils/uuid.js';
+import {
+  renderCustomerReminder,
+  renderReceiptCaption,
+  WHATSAPP_CAPTION_MAX_LENGTH,
+  WHATSAPP_TEXT_MAX_LENGTH,
+} from './templates.js';
 import { getWhatsAppProvider, StubWhatsAppProvider } from './whatsapp.js';
 
 type CustomerLike = Record<string, any>;
@@ -25,38 +30,75 @@ export function serializeMessageLog(log: Record<string, any>) {
   };
 }
 
+function resolveCategoryForCustomer(customer: CustomerLike, categoryOverride?: string): string {
+  const effectiveCategory = categoryOverride || customer.category;
+  if (
+    categoryOverride &&
+    customer.category !== categoryOverride &&
+    (!Array.isArray(customer.categories) || !customer.categories.includes(categoryOverride))
+  ) {
+    throw new ApiError(400, 'Customer is not assigned to the requested category.');
+  }
+  return effectiveCategory;
+}
+
+async function latestReceiptNumber(customerId: string): Promise<string | null> {
+  const latest = await Payment.findOne({ customer: customerId, deletedAt: null })
+    .sort({ paymentDate: -1, createdAt: -1 })
+    .select('receiptNumber')
+    .lean<{ receiptNumber?: string }>();
+  return latest?.receiptNumber || null;
+}
+
+export async function previewReminder(
+  customer: CustomerLike,
+  categoryOverride?: string,
+) {
+  const effectiveCategory = resolveCategoryForCustomer(customer, categoryOverride);
+  const receiptNumber = await latestReceiptNumber(String(customer._id));
+  const { message } = await renderCustomerReminder(customer, effectiveCategory, receiptNumber);
+  return {
+    category: effectiveCategory,
+    message,
+    contact_number: customer.contactNumber || '',
+    customer_name: customer.name || '',
+  };
+}
+
 /**
- * Builds the category-specific message, sends it, and ALWAYS writes a
- * MessageLog row (sent or failed).
+ * Builds the category-specific message (or uses an admin-edited message), sends
+ * it, and ALWAYS writes a MessageLog row (sent or failed).
  */
 export async function sendReminder(
   customer: CustomerLike,
   categoryOverride?: string,
+  customMessage?: string,
 ): Promise<{
   log: Record<string, any> | null;
   success: boolean;
   logPersisted: boolean;
 }> {
   return withCustomerLock(String(customer._id), async () => {
-    const effectiveCategory = categoryOverride || customer.category;
-    if (
-      categoryOverride &&
-      customer.category !== categoryOverride &&
-      (!Array.isArray(customer.categories) || !customer.categories.includes(categoryOverride))
-    ) {
-      throw new ApiError(400, 'Customer is not assigned to the requested category.');
-    }
+    const effectiveCategory = resolveCategoryForCustomer(customer, categoryOverride);
 
-    if (!(await Customer.exists({ _id: customer._id }))) {
+    if (!(await Customer.exists({ _id: customer._id, deletedAt: null }))) {
       throw new ApiError(404, 'Not found.');
     }
 
     const provider = getWhatsAppProvider();
-    const message = buildMessage({
-      category: effectiveCategory,
-      name: customer.name,
-      endDate: effectiveEndDate(customer, effectiveCategory),
-    });
+    let message: string;
+    if (customMessage && customMessage.trim()) {
+      message = customMessage;
+      if (message.length > WHATSAPP_TEXT_MAX_LENGTH) {
+        throw new ApiError(
+          400,
+          `Reminder message exceeds WhatsApp's ${WHATSAPP_TEXT_MAX_LENGTH}-character limit.`,
+        );
+      }
+    } else {
+      const receiptNumber = await latestReceiptNumber(String(customer._id));
+      ({ message } = await renderCustomerReminder(customer, effectiveCategory, receiptNumber));
+    }
 
     if (provider instanceof StubWhatsAppProvider) {
       const log = await MessageLog.create({
@@ -104,6 +146,38 @@ export async function sendReminder(
   });
 }
 
+export async function previewReceiptWhatsApp(
+  receiptType: 'customer' | 'manual',
+  receiptId: string,
+) {
+  if (!isUuid(receiptId)) {
+    throw new ApiError(404, receiptType === 'customer' ? 'Customer not found.' : 'Manual receipt not found.');
+  }
+
+  if (receiptType === 'customer') {
+    const customer = await Customer.findOne({ _id: receiptId, deletedAt: null }).lean<CustomerLike>();
+    if (!customer) throw new ApiError(404, 'Customer not found.');
+    const receiptNumber = await latestReceiptNumber(receiptId);
+    const message = await renderReceiptCaption('customer', customer, receiptNumber);
+    return {
+      message,
+      contact_number: customer.contactNumber || '',
+      name: customer.name || '',
+      receipt_number: receiptNumber,
+    };
+  }
+
+  const manual = await ManualReceipt.findById(receiptId).lean<Record<string, any>>();
+  if (!manual) throw new ApiError(404, 'Manual receipt not found.');
+  const message = await renderReceiptCaption('manual', manual);
+  return {
+    message,
+    contact_number: manual.contactNumber || '',
+    name: manual.name || '',
+    receipt_number: manual.receiptNumber || null,
+  };
+}
+
 function validatePdfBytes(pdf: Buffer): string | null {
   if (!pdf || pdf.length === 0) return 'PDF buffer is empty';
   if (!pdf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
@@ -122,6 +196,7 @@ function validatePdfBytes(pdf: Buffer): string | null {
 export async function sendReceiptViaWhatsApp(
   receiptType: 'customer' | 'manual',
   receiptId: string,
+  customCaption?: string,
 ): Promise<[boolean, string]> {
   const provider = getWhatsAppProvider();
 
@@ -141,13 +216,13 @@ export async function sendReceiptViaWhatsApp(
   let caption: string;
 
   if (receiptType === 'customer') {
-    const customer = await Customer.findById(receiptId).lean<CustomerLike>();
+    const customer = await Customer.findOne({ _id: receiptId, deletedAt: null }).lean<CustomerLike>();
     if (!customer) return [false, 'Customer not found.'];
 
     phone = customer.contactNumber || '';
     if (!phone) return [false, 'No contact number on file for this customer.'];
 
-    const payments = await Payment.find({ customer: receiptId })
+    const payments = await Payment.find({ customer: receiptId, deletedAt: null })
       .sort({ paymentDate: -1, createdAt: -1 })
       .lean<Record<string, any>[]>();
     const totalPaid = payments.reduce<ReturnType<typeof dec>>(
@@ -164,7 +239,17 @@ export async function sendReceiptViaWhatsApp(
       'Bhavesh Solanki',
     );
     filename = `receipt_${slugifyFilename(customer.name)}.pdf`;
-    caption = `Payment receipt for ${customer.name} — Bhavesh Solanki RTO & Insurance Advisor`;
+    try {
+      caption =
+        customCaption && customCaption.trim()
+          ? customCaption
+          : await renderReceiptCaption('customer', customer, payments[0]?.receiptNumber || null);
+    } catch (error) {
+      return [false, error instanceof Error ? error.message : String(error)];
+    }
+    if (caption.length > WHATSAPP_CAPTION_MAX_LENGTH) {
+      return [false, `Receipt caption exceeds WhatsApp's ${WHATSAPP_CAPTION_MAX_LENGTH}-character limit.`];
+    }
   } else if (receiptType === 'manual') {
     const manual = await ManualReceipt.findById(receiptId).lean<Record<string, any>>();
     if (!manual) return [false, 'Manual receipt not found.'];
@@ -188,7 +273,17 @@ export async function sendReceiptViaWhatsApp(
       'Bhavesh Solanki',
     );
     filename = `manual_receipt_${slugifyFilename(manual.name)}.pdf`;
-    caption = `Manual receipt ${manual.receiptNumber} — Bhavesh Solanki RTO & Insurance Advisor`;
+    try {
+      caption =
+        customCaption && customCaption.trim()
+          ? customCaption
+          : await renderReceiptCaption('manual', manual);
+    } catch (error) {
+      return [false, error instanceof Error ? error.message : String(error)];
+    }
+    if (caption.length > WHATSAPP_CAPTION_MAX_LENGTH) {
+      return [false, `Receipt caption exceeds WhatsApp's ${WHATSAPP_CAPTION_MAX_LENGTH}-character limit.`];
+    }
   } else {
     return [false, 'Invalid receipt type.'];
   }

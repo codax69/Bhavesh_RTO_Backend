@@ -9,6 +9,7 @@ import { dateOnly, parseDateOnly, todayDate } from '../../utils/dates.js';
 import { dec, money, moneyNumber, toDecimal128 } from '../../utils/money.js';
 import { slugifyFilename } from '../../utils/strings.js';
 import { isUuid } from '../../utils/uuid.js';
+import { extractCustomerServices } from '../customers/serializers.js';
 import { recomputeAmountPaid } from '../customers/service.js';
 import { nextManualReceiptNumber, nextPaymentReceiptNumber } from './ids.js';
 import { serializePayment } from './serializers.js';
@@ -57,7 +58,9 @@ export async function recordPayment(input: {
 }) {
   return withCustomerLock(input.customer_id, async () =>
     withOptionalTransaction(async (session) => {
-      const customer = await Customer.findById(input.customer_id).session(session).lean();
+      const customer = await Customer.findOne({ _id: input.customer_id, deletedAt: null })
+        .session(session)
+        .lean();
       if (!customer) {
         throw new ApiError(400, 'customer_id: Customer not found.', {
           customer_id: ['Customer not found.'],
@@ -102,12 +105,74 @@ export async function recordPayment(input: {
   );
 }
 
+function ledgerSnapshotSignature(customers: AnyRecord[], payments: AnyRecord[]): string {
+  const custSig = customers
+    .map((c) => {
+      const updated = c.updatedAt instanceof Date ? c.updatedAt.getTime() : '';
+      return `${c._id}:${dec(c.amountTotal).toFixed(2)}:${dec(c.amountPaid).toFixed(2)}:${updated}`;
+    })
+    .join('|');
+  const paySig = payments
+    .map((p) => `${p._id}:${p.customer}:${dec(p.amount).toFixed(2)}:${p.method ?? ''}`)
+    .join('|');
+  return `${custSig}::${paySig}`;
+}
+
+async function readConsistentOverallLedger(): Promise<{
+  customers: AnyRecord[];
+  payments: AnyRecord[];
+  manualReceipts: AnyRecord[];
+}> {
+  return withOptionalTransaction(async (session) => {
+    if (session) {
+      const customers = await Customer.find({ deletedAt: null })
+        .sort({ createdAt: -1 })
+        .session(session)
+        .lean<AnyRecord[]>();
+      const payments = await Payment.find({ deletedAt: null })
+        .sort({ paymentDate: -1, createdAt: -1 })
+        .session(session)
+        .lean<AnyRecord[]>();
+      const manualReceipts = await ManualReceipt.find({})
+        .sort({ createdAt: -1 })
+        .session(session)
+        .lean<AnyRecord[]>();
+      return { customers, payments, manualReceipts };
+    }
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const [customers, payments, manualReceipts] = await Promise.all([
+        Customer.find({ deletedAt: null }).sort({ createdAt: -1 }).lean<AnyRecord[]>(),
+        Payment.find({ deletedAt: null }).sort({ paymentDate: -1, createdAt: -1 }).lean<AnyRecord[]>(),
+        ManualReceipt.find({}).sort({ createdAt: -1 }).lean<AnyRecord[]>(),
+      ]);
+
+      const [verifyCustomers, verifyPayments] = await Promise.all([
+        Customer.find(
+          { deletedAt: null },
+          { _id: 1, amountTotal: 1, amountPaid: 1, updatedAt: 1 },
+        )
+          .sort({ createdAt: -1 })
+          .lean<AnyRecord[]>(),
+        Payment.find({ deletedAt: null }, { _id: 1, customer: 1, amount: 1, method: 1 })
+          .sort({ paymentDate: -1, createdAt: -1 })
+          .lean<AnyRecord[]>(),
+      ]);
+
+      if (
+        ledgerSnapshotSignature(customers, payments) ===
+        ledgerSnapshotSignature(verifyCustomers, verifyPayments)
+      ) {
+        return { customers, payments, manualReceipts };
+      }
+    }
+
+    throw new ApiError(409, 'Receipt ledger changed concurrently. Please retry.');
+  });
+}
+
 export async function overallReceipts() {
-  const [customers, payments, manualReceipts] = await Promise.all([
-    Customer.find({}).sort({ createdAt: -1 }).lean<AnyRecord[]>(),
-    Payment.find({}).sort({ paymentDate: -1, createdAt: -1 }).lean<AnyRecord[]>(),
-    ManualReceipt.find({}).sort({ createdAt: -1 }).lean<AnyRecord[]>(),
-  ]);
+  const { customers, payments, manualReceipts } = await readConsistentOverallLedger();
 
   // Payments are already newest-first, so the first row per customer is the
   // one whose method the receipt list shows.
@@ -136,6 +201,9 @@ export async function overallReceipts() {
     grandPaid = grandPaid.plus(paid);
     grandPending = grandPending.plus(pending);
 
+    const services = extractCustomerServices(customer);
+    const serviceText = services.map((entry) => entry.label).join('; ') || null;
+
     rows.push({
       id: customer._id,
       type: isBroker ? 'broker' : 'customer',
@@ -145,7 +213,8 @@ export async function overallReceipts() {
       contact_number: customer.contactNumber,
       category: customer.category,
       categories: customer.categories?.length ? customer.categories : [customer.category],
-      service: null,
+      service: serviceText,
+      services,
       vehicle_number: customer.vehicleNumber ?? null,
       method,
       amount_total: moneyNumber(total),
@@ -202,7 +271,9 @@ export async function updateCustomerReceiptAmount(
 
   return withCustomerLock(customerId, async () =>
     withOptionalTransaction(async (session) => {
-      const customer = await Customer.findById(customerId).session(session).lean<AnyRecord>();
+      const customer = await Customer.findOne({ _id: customerId, deletedAt: null })
+        .session(session)
+        .lean<AnyRecord>();
       if (!customer) throw new ApiError(404, 'Customer not found.');
 
       const originalAmountTotal = customer.amountTotal;
@@ -226,7 +297,7 @@ export async function updateCustomerReceiptAmount(
         if (input.amount_paid !== undefined) {
           const newPaid = dec(input.amount_paid);
           const aggregate = Payment.aggregate<{ total: any }>([
-            { $match: { customer: customerId } },
+            { $match: { customer: customerId, deletedAt: null } },
             { $group: { _id: null, total: { $sum: '$amount' } } },
           ]);
           if (session) aggregate.session(session);
@@ -240,7 +311,7 @@ export async function updateCustomerReceiptAmount(
             amountPaidMutated = true;
           } else if (delta.lessThan(0)) {
             let remaining = delta.abs();
-            const payments = await Payment.find({ customer: customerId })
+            const payments = await Payment.find({ customer: customerId, deletedAt: null })
               .sort({ paymentDate: -1, createdAt: -1 })
               .session(session)
               .lean<IPayment[]>();
@@ -269,7 +340,9 @@ export async function updateCustomerReceiptAmount(
           await recomputeAmountPaid(customerId, session);
         }
 
-        const updated = await Customer.findById(customerId).session(session).lean<AnyRecord>();
+        const updated = await Customer.findOne({ _id: customerId, deletedAt: null })
+          .session(session)
+          .lean<AnyRecord>();
         return {
           success: true,
           message: 'Receipt amount updated successfully.',
@@ -326,10 +399,12 @@ function DecimalMin(left: ReturnType<typeof dec>, right: ReturnType<typeof dec>)
 async function readConsistentCustomerPayments(customerId: string) {
   return withCustomerLock(customerId, () =>
     withOptionalTransaction(async (session) => {
-      const customer = await Customer.findById(customerId).session(session).lean<AnyRecord>();
+      const customer = await Customer.findOne({ _id: customerId, deletedAt: null })
+        .session(session)
+        .lean<AnyRecord>();
       if (!customer) throw new ApiError(404, 'Customer not found.');
 
-      const payments = await Payment.find({ customer: customerId })
+      const payments = await Payment.find({ customer: customerId, deletedAt: null })
         .sort({ paymentDate: -1, createdAt: -1 })
         .session(session)
         .lean<AnyRecord[]>();
@@ -355,6 +430,8 @@ export async function customerReceipt(customerId: string) {
         name: customer.name,
         contact_number: customer.contactNumber,
         category: customer.category,
+        categories: customer.categories?.length ? customer.categories : [customer.category],
+        services: extractCustomerServices(customer),
         vehicle_number: customer.vehicleNumber ?? null,
         start_date: dateOnly(customer.startDate),
         end_date: dateOnly(customer.endDate),

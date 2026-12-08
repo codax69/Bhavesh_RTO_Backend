@@ -4,7 +4,9 @@ import { validate } from '../../middleware/validate.js';
 import {
   getCustomerReceipt,
   getCustomerReceiptPdf,
+  getCustomerReceiptWhatsAppPreview,
   getManualReceiptPdf,
+  getManualReceiptWhatsAppPreview,
   getOverallReceipts,
   postManualReceiptPdf,
   postRecordPayment,
@@ -18,6 +20,7 @@ import {
   manualReceiptSchema,
   manualReceiptUpdateSchema,
   recordPaymentSchema,
+  sendReceiptWhatsAppSchema,
   updateReceiptAmountSchema,
 } from './schemas.js';
 
@@ -37,8 +40,18 @@ receiptsRouter.post('/manual', validate({ body: manualReceiptSchema }), postSave
 receiptsRouter.post('/manual-pdf', validate({ body: manualReceiptSchema }), postManualReceiptPdf);
 receiptsRouter.put('/manual/:receiptId', validate({ body: manualReceiptUpdateSchema }), putManualReceipt);
 receiptsRouter.get('/manual/:receiptId/pdf', getManualReceiptPdf);
-receiptsRouter.post('/manual/:receiptId/send-whatsapp', postSendManualReceiptWhatsApp);
+receiptsRouter.get('/manual/:receiptId/whatsapp-preview', getManualReceiptWhatsAppPreview);
+receiptsRouter.post(
+  '/manual/:receiptId/send-whatsapp',
+  validate({ body: sendReceiptWhatsAppSchema }),
+  postSendManualReceiptWhatsApp,
+);
 receiptsRouter.put('/:customerId/amount', validate({ body: updateReceiptAmountSchema }), putCustomerReceiptAmount);
-receiptsRouter.get('/:customerId', getCustomerReceipt);
+receiptsRouter.get('/:customerId/whatsapp-preview', getCustomerReceiptWhatsAppPreview);
 receiptsRouter.get('/:customerId/pdf', getCustomerReceiptPdf);
-receiptsRouter.post('/:customerId/send-whatsapp', postSendCustomerReceiptWhatsApp);
+receiptsRouter.get('/:customerId', getCustomerReceipt);
+receiptsRouter.post(
+  '/:customerId/send-whatsapp',
+  validate({ body: sendReceiptWhatsAppSchema }),
+  postSendCustomerReceiptWhatsApp,
+);

@@ -10,6 +10,7 @@ export interface IMessageLog {
   sentAt: Date;
   status: 'sent' | 'failed';
   providerResponse: string | null;
+  deletedAt: Date | null;
 }
 
 const messageLogSchema = new Schema<IMessageLog>(
@@ -21,6 +22,7 @@ const messageLogSchema = new Schema<IMessageLog>(
     sentAt: { type: Date, default: Date.now },
     status: { type: String, required: true, enum: ['sent', 'failed'] },
     providerResponse: { type: String, default: null },
+    deletedAt: { type: Date, default: null, index: true },
   },
   { collection: 'message_logs', versionKey: false },
 );

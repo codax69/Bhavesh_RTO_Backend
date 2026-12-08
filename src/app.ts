@@ -13,6 +13,7 @@ import customerRoutes from './modules/customers/routes.js';
 import dashboardRoutes from './modules/dashboard/routes.js';
 import { paymentsRouter, receiptsRouter } from './modules/payments/routes.js';
 import remarkRoutes from './modules/remarks/routes.js';
+import reminderRoutes from './modules/reminders/routes.js';
 
 export function createApp() {
   const app = express();
@@ -59,6 +60,7 @@ export function createApp() {
   app.use('/api/remarks', remarkRoutes);
   app.use('/api/payments', paymentsRouter);
   app.use('/api/receipts', receiptsRouter);
+  app.use('/api/reminders', reminderRoutes);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

@@ -175,7 +175,11 @@ business response follows `{ success, message?, data?, errors? }`.
 | POST | `/api/auth/password-reset/request` | Always returns a generic message |
 | POST | `/api/auth/password-reset/confirm` | `{ uid, token, new_password }` |
 | GET/POST | `/api/customers` | List (paginated/filterable) / create |
-| GET/PUT/PATCH/DELETE | `/api/customers/:id` | Customer CRUD |
+| GET/PUT/PATCH/DELETE | `/api/customers/:id` | Customer CRUD (soft delete on `DELETE`) |
+| GET | `/api/customers/trash` | List soft-deleted customers |
+| POST | `/api/customers/:id/restore` | Restore soft-deleted customer |
+| POST | `/api/customers/:id/recover` | Reconcile retained standalone recovery state |
+| DELETE | `/api/customers/:id/permanent` | Permanently delete trashed customer |
 | GET | `/api/customers/expiring-soon?days=30` | Expiry window |
 | POST | `/api/customers/:id/send-reminder` | WhatsApp reminder + `MessageLog` |
 | GET/POST | `/api/payments` | Record a payment (`POST /api/payments`) |
@@ -251,6 +255,7 @@ hide unrelated fields, exactly like the Django `CATEGORY_SERIALIZERS`.
 | `npm start` | Run the compiled server |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run scan-expiring -- [days]` | Run the expiry scan once |
+| `npm run recover:customer -- <id>` | Reconcile retained recovery state for a customer ID |
 | `npm run seed:admin -- "<name>" <email> "<password>"` | Create the verified admin |
 
 `npm run seed:all` can use any database selected by `MONGODB_URI`. If that

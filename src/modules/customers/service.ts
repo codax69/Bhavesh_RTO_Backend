@@ -35,21 +35,36 @@ interface ListQuery {
   page_size: number;
 }
 
+interface TrashListQuery {
+  search?: string;
+  page: number;
+  page_size: number;
+}
+
 function parseMonth(value: string | undefined): number | null {
   if (!value) return null;
   const month = Number(value);
   return Number.isInteger(month) && month >= 1 && month <= 12 ? month : null;
 }
 
-async function remarksFor(ids: string[]): Promise<Map<string, RemarkSummary>> {
+async function remarksFor(
+  ids: string[],
+  includeDeleted = false,
+  session: ClientSession | null = null,
+): Promise<Map<string, RemarkSummary>> {
   const result = new Map<string, RemarkSummary>();
   if (!ids.length) return result;
 
-  const rows = await Remark.aggregate<{ _id: string; count: number; latest: string }>([
-    { $match: { customer: { $in: ids } } },
+  const match: Record<string, unknown> = { customer: { $in: ids } };
+  if (!includeDeleted) match.deletedAt = null;
+
+  const aggregate = Remark.aggregate<{ _id: string; count: number; latest: string }>([
+    { $match: match },
     { $sort: { createdAt: -1 } },
     { $group: { _id: '$customer', count: { $sum: 1 }, latest: { $first: '$text' } } },
   ]);
+  if (session) aggregate.session(session);
+  const rows = await aggregate;
 
   for (const row of rows) {
     result.set(row._id, { count: row.count, latest: row.latest ?? null });
@@ -57,8 +72,10 @@ async function remarksFor(ids: string[]): Promise<Map<string, RemarkSummary>> {
   return result;
 }
 
-function buildFilter(query: ListQuery): FilterQuery<ICustomer> {
-  const conditions: FilterQuery<ICustomer>[] = [];
+function buildFilter(query: ListQuery, includeDeleted = false): FilterQuery<ICustomer> {
+  const conditions: FilterQuery<ICustomer>[] = [
+    includeDeleted ? { deletedAt: { $ne: null } } : { deletedAt: null },
+  ];
 
   if (query.category) {
     conditions.push({ $or: [{ category: query.category }, { categories: query.category }] });
@@ -187,9 +204,34 @@ export async function listCustomers(req: Request, query: ListQuery) {
   };
 }
 
+export async function listTrashedCustomers(req: Request, query: TrashListQuery) {
+  const filter = buildFilter({ search: query.search, page: query.page, page_size: query.page_size }, true);
+  const { page, pageSize, skip, limit } = pageParams(query.page, query.page_size);
+
+  const total = await Customer.countDocuments(filter);
+  const customers = await Customer.find(filter)
+    .sort({ deletedAt: -1, createdAt: -1, _id: -1 })
+    .skip(skip)
+    .limit(limit)
+    .lean<CustomerLike[]>();
+
+  const remarks = await remarksFor(customers.map((c) => c._id), true);
+  const data = customers.map((customer) =>
+    serializeBaseCustomer(customer, remarks.get(customer._id) || { count: 0, latest: null }),
+  );
+
+  return {
+    success: true,
+    total,
+    next: page * pageSize < total ? pageUrl(req, page + 1) : null,
+    previous: page > 1 ? pageUrl(req, page - 1) : null,
+    data,
+  };
+}
+
 export async function getCustomerOr404(id: string): Promise<CustomerLike> {
   if (!isUuid(id)) throw new ApiError(404, 'Not found.');
-  const customer = await Customer.findById(id).lean<CustomerLike>();
+  const customer = await Customer.findOne({ _id: id, deletedAt: null }).lean<CustomerLike>();
   if (!customer) throw new ApiError(404, 'Not found.');
   return customer;
 }
@@ -273,15 +315,16 @@ export async function updateCustomer(id: string, input: Record<string, any>, par
       updatingDates
         ? {
             _id: id,
+            deletedAt: null,
             startDate: existing.startDate ?? null,
             endDate: existing.endDate ?? null,
           }
-        : { _id: id },
+        : { _id: id, deletedAt: null },
       { $set: updates },
       { new: true, runValidators: true },
     ).lean<CustomerLike>();
     if (!customer) {
-      if (!(await Customer.exists({ _id: id }))) throw new ApiError(404, 'Not found.');
+      if (!(await Customer.exists({ _id: id, deletedAt: null }))) throw new ApiError(404, 'Not found.');
       throw new ApiError(409, 'Customer dates changed during the update. Please retry.');
     }
 
@@ -317,7 +360,7 @@ function hasExpiringServiceDate(customer: CustomerLike, startBound: number, endB
   return false;
 }
 
-interface DeletionRecoveryDoc {
+interface HardDeletionRecoveryDoc {
   _id: string;
   customer: ICustomer;
   payments: IPayment[];
@@ -326,23 +369,127 @@ interface DeletionRecoveryDoc {
   updatedAt: Date;
 }
 
-function recoveryCollection() {
+interface SoftStateRecoveryDoc {
+  _id: string;
+  kind: 'trash' | 'restore';
+  status: 'pending' | 'completed';
+  rollbackDeletedAt: Date | null;
+  rollbackAmountPaid?: unknown;
+  paymentIds: string[];
+  remarkIds: string[];
+  logIds: string[];
+  completedAt?: Date | null;
+  updatedAt: Date;
+}
+
+function softStateRecoveryCollection() {
   return mongoose.connection.readyState === 1
-    ? mongoose.connection.collection<DeletionRecoveryDoc>('deletion_recoveries')
+    ? mongoose.connection.collection<SoftStateRecoveryDoc>('customer_state_recoveries')
     : null;
 }
 
-async function restoreDeletedRecords(
+function recoveryCollection() {
+  return mongoose.connection.readyState === 1
+    ? mongoose.connection.collection<HardDeletionRecoveryDoc>('deletion_recoveries')
+    : null;
+}
+
+async function rollbackCustomerDeletedState(
   id: string,
-  customer: ICustomer,
+  mode: 'trash' | 'restore',
+  rollbackDeletedAt: Date | null,
+  paymentIds: string[],
+  remarkIds: string[],
+  logIds: string[],
+  rollbackAmountPaid?: unknown,
+): Promise<unknown[]> {
+  const dependentOps: Array<Promise<unknown>> = [];
+  if (paymentIds.length) {
+    dependentOps.push(
+      Payment.updateMany({ _id: { $in: paymentIds } }, { $set: { deletedAt: rollbackDeletedAt } }),
+    );
+  }
+  if (remarkIds.length) {
+    dependentOps.push(
+      Remark.updateMany({ _id: { $in: remarkIds } }, { $set: { deletedAt: rollbackDeletedAt } }),
+    );
+  }
+  if (logIds.length) {
+    dependentOps.push(
+      MessageLog.updateMany({ _id: { $in: logIds } }, { $set: { deletedAt: rollbackDeletedAt } }),
+    );
+  }
+
+  if (mode === 'trash') {
+    // Attempt every dependent compensation independently before restoring the customer to active.
+    const dependentResults = await Promise.allSettled(dependentOps);
+    const failures = dependentResults
+      .filter((res): res is PromiseRejectedResult => res.status === 'rejected')
+      .map((res) => res.reason);
+
+    if (failures.length > 0) {
+      return failures;
+    }
+
+    try {
+      await Customer.updateOne({ _id: id }, { $set: { deletedAt: rollbackDeletedAt } });
+    } catch (customerError) {
+      return [customerError];
+    }
+    return [];
+  }
+
+  const customerRollbackSet: Record<string, unknown> = { deletedAt: rollbackDeletedAt };
+  if (rollbackAmountPaid !== undefined) {
+    customerRollbackSet.amountPaid = rollbackAmountPaid;
+  }
+
+  const allResults = await Promise.allSettled([
+    Customer.updateOne({ _id: id }, { $set: customerRollbackSet }),
+    ...dependentOps,
+  ]);
+  return allResults
+    .filter((res): res is PromiseRejectedResult => res.status === 'rejected')
+    .map((res) => res.reason);
+}
+
+async function resolveSoftStateRecovery(
+  id: string,
+  softCol: NonNullable<ReturnType<typeof softStateRecoveryCollection>>,
+  state: SoftStateRecoveryDoc,
+): Promise<boolean> {
+  if (state.status === 'completed') {
+    await softCol.deleteOne({ _id: id });
+    return true;
+  }
+
+  const failures = await rollbackCustomerDeletedState(
+    id,
+    state.kind,
+    state.rollbackDeletedAt,
+    state.paymentIds,
+    state.remarkIds,
+    state.logIds,
+    state.rollbackAmountPaid,
+  );
+  if (failures.length === 1) {
+    throw failures[0];
+  }
+  if (failures.length > 1) {
+    throw new AggregateError(
+      failures,
+      `Customer ${state.kind} recovery was incomplete; recovery state retained.`,
+    );
+  }
+  await softCol.deleteOne({ _id: id });
+  return true;
+}
+
+async function upsertDependentRecords(
   payments: IPayment[],
   remarks: IRemark[],
   logs: IMessageLog[],
-): Promise<boolean> {
-  if (await Customer.exists({ _id: id })) {
-    return false;
-  }
-
+): Promise<void> {
   if (payments.length) {
     await Payment.bulkWrite(
       payments.map((row) => ({
@@ -376,6 +523,82 @@ async function restoreDeletedRecords(
       })),
     );
   }
+}
+
+async function allDependentsPresent(
+  payments: IPayment[],
+  remarks: IRemark[],
+  logs: IMessageLog[],
+): Promise<boolean> {
+  const [payCount, remCount, logCount] = await Promise.all([
+    payments.length ? Payment.countDocuments({ _id: { $in: payments.map((p) => p._id) } }) : 0,
+    remarks.length ? Remark.countDocuments({ _id: { $in: remarks.map((r) => r._id) } }) : 0,
+    logs.length ? MessageLog.countDocuments({ _id: { $in: logs.map((l) => l._id) } }) : 0,
+  ]);
+  return payCount === payments.length && remCount === remarks.length && logCount === logs.length;
+}
+
+async function resolvePendingRecoveryBeforeMutation(id: string): Promise<void> {
+  const softCol = softStateRecoveryCollection();
+  if (softCol) {
+    const softState = await softCol.findOne({ _id: id });
+    if (softState) {
+      await resolveSoftStateRecovery(id, softCol, softState);
+    }
+  }
+
+  const hardCol = recoveryCollection();
+  if (hardCol) {
+    const hardState = await hardCol.findOne({ _id: id });
+    if (hardState) {
+      const customerExists = Boolean(await Customer.exists({ _id: id }));
+      if (!customerExists) {
+        const restored = await restoreDeletedRecords(
+          id,
+          hardState.customer,
+          hardState.payments,
+          hardState.remarks,
+          hardState.logs,
+        );
+        if (!restored) {
+          throw new ApiError(
+            409,
+            'Pending deletion recovery record exists for this customer and could not be restored.',
+          );
+        }
+        await hardCol.deleteOne({ _id: id });
+        return;
+      }
+
+      if (await allDependentsPresent(hardState.payments, hardState.remarks, hardState.logs)) {
+        await hardCol.deleteOne({ _id: id });
+        return;
+      }
+
+      await upsertDependentRecords(hardState.payments, hardState.remarks, hardState.logs);
+      if (!(await allDependentsPresent(hardState.payments, hardState.remarks, hardState.logs))) {
+        throw new ApiError(
+          409,
+          'Pending deletion recovery record exists for this customer and could not be verified intact.',
+        );
+      }
+      await hardCol.deleteOne({ _id: id });
+    }
+  }
+}
+
+async function restoreDeletedRecords(
+  id: string,
+  customer: ICustomer,
+  payments: IPayment[],
+  remarks: IRemark[],
+  logs: IMessageLog[],
+): Promise<boolean> {
+  if (await Customer.exists({ _id: id })) {
+    return false;
+  }
+
+  await upsertDependentRecords(payments, remarks, logs);
   const result = await Customer.updateOne(
     { _id: id },
     { $setOnInsert: customer as Record<string, any> },
@@ -384,13 +607,238 @@ async function restoreDeletedRecords(
   return result.upsertedCount > 0;
 }
 
+async function transitionCustomerDeletedState(
+  id: string,
+  session: ClientSession | null,
+  mode: 'trash' | 'restore',
+  afterTransition?: (customer: CustomerLike) => Promise<CustomerLike | void>,
+): Promise<CustomerLike> {
+  const fromFilter = mode === 'trash' ? { deletedAt: null } : { deletedAt: { $ne: null } };
+  const notFoundMessage = mode === 'trash' ? 'Not found.' : 'Customer not found in trash.';
+
+  if (session) {
+    const customer = await Customer.findOne({ _id: id, ...fromFilter })
+      .session(session)
+      .lean<CustomerLike>();
+    if (!customer) throw new ApiError(404, notFoundMessage);
+
+    const nextDeletedAt = mode === 'trash' ? new Date() : null;
+    await Customer.updateOne(
+      { _id: id, ...fromFilter },
+      { $set: { deletedAt: nextDeletedAt } },
+    ).session(session);
+    await Payment.updateMany(
+      { customer: id, ...fromFilter },
+      { $set: { deletedAt: nextDeletedAt } },
+    ).session(session);
+    await Remark.updateMany(
+      { customer: id, ...fromFilter },
+      { $set: { deletedAt: nextDeletedAt } },
+    ).session(session);
+    await MessageLog.updateMany(
+      { customer: id, ...fromFilter },
+      { $set: { deletedAt: nextDeletedAt } },
+    ).session(session);
+    const transitioned = { ...customer, deletedAt: nextDeletedAt };
+    return (await afterTransition?.(transitioned)) || transitioned;
+  }
+
+  await resolvePendingRecoveryBeforeMutation(id);
+
+  const customer = await Customer.findOne({ _id: id, ...fromFilter }).lean<CustomerLike>();
+  if (!customer) throw new ApiError(404, notFoundMessage);
+
+  const nextDeletedAt = mode === 'trash' ? new Date() : null;
+  const rollbackDeletedAt = mode === 'trash' ? null : (customer.deletedAt as Date);
+  const rollbackAmountPaid = mode === 'restore' ? customer.amountPaid : undefined;
+
+  const softCol = softStateRecoveryCollection();
+  const [paymentRows, remarkRows, logRows] = await Promise.all([
+    Payment.find({ customer: id, ...fromFilter }, { _id: 1 }).lean<Array<{ _id: string }>>(),
+    Remark.find({ customer: id, ...fromFilter }, { _id: 1 }).lean<Array<{ _id: string }>>(),
+    MessageLog.find({ customer: id, ...fromFilter }, { _id: 1 }).lean<Array<{ _id: string }>>(),
+  ]);
+  const paymentIds = paymentRows.map((row) => row._id);
+  const remarkIds = remarkRows.map((row) => row._id);
+  const logIds = logRows.map((row) => row._id);
+
+  if (softCol) {
+    await softCol.replaceOne(
+      { _id: id },
+      {
+        kind: mode,
+        status: 'pending',
+        rollbackDeletedAt,
+        ...(rollbackAmountPaid !== undefined ? { rollbackAmountPaid } : {}),
+        paymentIds,
+        remarkIds,
+        logIds,
+        completedAt: null,
+        updatedAt: new Date(),
+      },
+      { upsert: true },
+    );
+  }
+
+  let customerResult: { matchedCount: number };
+  try {
+    customerResult = await Customer.updateOne(
+      { _id: id, ...fromFilter },
+      { $set: { deletedAt: nextDeletedAt } },
+    );
+  } catch (error) {
+    if (softCol) {
+      // Only remove recovery record if we can positively verify the customer update did not apply.
+      const current = await Customer.findOne({ _id: id }, { deletedAt: 1 })
+        .lean<{ deletedAt?: Date | null }>()
+        .catch(() => undefined);
+      const confirmedNotApplied =
+        current !== undefined &&
+        current !== null &&
+        (mode === 'trash'
+          ? (current.deletedAt ?? null) === null
+          : current.deletedAt instanceof Date &&
+            rollbackDeletedAt instanceof Date &&
+            current.deletedAt.getTime() === rollbackDeletedAt.getTime());
+      if (confirmedNotApplied) {
+        await softCol.deleteOne({ _id: id }).catch(() => undefined);
+      }
+    }
+    throw error;
+  }
+  if (customerResult.matchedCount === 0) {
+    if (softCol) await softCol.deleteOne({ _id: id }).catch(() => undefined);
+    throw new ApiError(404, notFoundMessage);
+  }
+
+  let finalCustomer: CustomerLike | undefined;
+  let skipCompensationOnUncertainCompletion = false;
+  try {
+    if (paymentIds.length) {
+      await Payment.updateMany({ _id: { $in: paymentIds } }, { $set: { deletedAt: nextDeletedAt } });
+    }
+    if (remarkIds.length) {
+      await Remark.updateMany({ _id: { $in: remarkIds } }, { $set: { deletedAt: nextDeletedAt } });
+    }
+    if (logIds.length) {
+      await MessageLog.updateMany({ _id: { $in: logIds } }, { $set: { deletedAt: nextDeletedAt } });
+    }
+    const transitioned = { ...customer, deletedAt: nextDeletedAt };
+    finalCustomer = (await afterTransition?.(transitioned)) || transitioned;
+    if (softCol) {
+      let completionConfirmed = false;
+      try {
+        await softCol.updateOne(
+          { _id: id },
+          { $set: { status: 'completed', completedAt: new Date(), updatedAt: new Date() } },
+        );
+        completionConfirmed = true;
+      } catch (completionError) {
+        const record = await softCol.findOne({ _id: id }).catch(() => undefined);
+        if (record?.status === 'completed') {
+          completionConfirmed = true;
+        } else if (record?.status === 'pending') {
+          throw completionError;
+        } else {
+          // Outcome of completion write is uncertain; preserve journal state without compensating.
+          skipCompensationOnUncertainCompletion = true;
+          throw completionError;
+        }
+      }
+      if (completionConfirmed) {
+        await softCol.deleteOne({ _id: id }).catch((err) => {
+          console.warn('[customers] failed to clear completed soft-state recovery doc', id, err);
+        });
+      }
+    }
+    return finalCustomer;
+  } catch (error) {
+    if (skipCompensationOnUncertainCompletion) {
+      throw error;
+    }
+    if (softCol) {
+      const currentRecord = await softCol.findOne({ _id: id }).catch(() => undefined);
+      if (currentRecord?.status === 'completed' && finalCustomer) {
+        await softCol.deleteOne({ _id: id }).catch((err) => {
+          console.warn('[customers] failed to clear completed soft-state recovery doc', id, err);
+        });
+        return finalCustomer;
+      }
+      if (currentRecord?.status !== 'pending') {
+        throw error;
+      }
+    }
+    const compensationFailures = await rollbackCustomerDeletedState(
+      id,
+      mode,
+      rollbackDeletedAt,
+      paymentIds,
+      remarkIds,
+      logIds,
+      rollbackAmountPaid,
+    );
+    if (compensationFailures.length > 0) {
+      throw new AggregateError(
+        [error, ...compensationFailures],
+        `Customer ${mode} failed and standalone rollback was incomplete; recovery state retained.`,
+      );
+    }
+    if (softCol) {
+      await softCol.deleteOne({ _id: id }).catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
 export async function deleteCustomer(id: string): Promise<void> {
   if (!isUuid(id)) throw new ApiError(404, 'Not found.');
 
   await withCustomerLock(id, () =>
     withOptionalTransaction(async (session) => {
+      await transitionCustomerDeletedState(id, session, 'trash');
+    }),
+  );
+}
+
+export async function restoreCustomer(id: string) {
+  if (!isUuid(id)) throw new ApiError(404, 'Customer not found in trash.');
+
+  const data = await withCustomerLock(id, () =>
+    withOptionalTransaction(async (session) => {
+      let remarkSummary: RemarkSummary = { count: 0, latest: null };
+      const restored = await transitionCustomerDeletedState(id, session, 'restore', async (customer) => {
+        await recomputeAmountPaid(id, session);
+        const freshCustomer = await Customer.findOne({ _id: id, deletedAt: null })
+          .session(session)
+          .lean<CustomerLike>();
+        const remarks = await remarksFor([id], false, session);
+        remarkSummary = remarks.get(id) || { count: 0, latest: null };
+        return freshCustomer || customer;
+      });
+      return serializeBaseCustomer(restored, remarkSummary);
+    }),
+  );
+
+  return {
+    success: true,
+    message: 'Customer restored.',
+    data,
+  };
+}
+
+export async function permanentlyDeleteCustomer(id: string): Promise<void> {
+  if (!isUuid(id)) throw new ApiError(404, 'Not found.');
+
+  await withCustomerLock(id, () =>
+    withOptionalTransaction(async (session) => {
+      if (!session) {
+        await resolvePendingRecoveryBeforeMutation(id);
+      }
       const recoveryCol = !session ? recoveryCollection() : null;
       const customer = await Customer.findById(id).session(session).lean<ICustomer>();
+      if (customer && !customer.deletedAt) {
+        throw new ApiError(400, 'Move customer to trash before permanently deleting.');
+      }
       if (!customer) {
         // Allow retrying cleanup of orphaned dependent records if an earlier
         // non-transactional deletion removed the customer before failing.
@@ -441,7 +889,10 @@ export async function deleteCustomer(id: string): Promise<void> {
         await Payment.deleteMany({ customer: id }).session(session);
         await Remark.deleteMany({ customer: id }).session(session);
         await MessageLog.deleteMany({ customer: id }).session(session);
-        await Customer.deleteOne({ _id: id }).session(session);
+        const deleteResult = await Customer.deleteOne({ _id: id, deletedAt: { $ne: null } }).session(session);
+        if (deleteResult.deletedCount === 0) {
+          throw new ApiError(400, 'Move customer to trash before permanently deleting.');
+        }
         return;
       }
 
@@ -454,16 +905,19 @@ export async function deleteCustomer(id: string): Promise<void> {
       ]);
 
       if (recoveryCol) {
-        await recoveryCol.updateOne(
+        await recoveryCol.replaceOne(
           { _id: id },
-          { $set: { customer, payments, remarks, logs, updatedAt: new Date() } },
+          { customer, payments, remarks, logs, updatedAt: new Date() },
           { upsert: true },
         );
       }
 
-      const deleteResult = await Customer.deleteOne({ _id: id });
+      const deleteResult = await Customer.deleteOne({ _id: id, deletedAt: { $ne: null } });
       if (deleteResult.deletedCount === 0) {
         if (recoveryCol) await recoveryCol.deleteOne({ _id: id });
+        if (await Customer.exists({ _id: id })) {
+          throw new ApiError(400, 'Move customer to trash before permanently deleting.');
+        }
         throw new ApiError(404, 'Not found.');
       }
 
@@ -490,21 +944,38 @@ export async function deleteCustomer(id: string): Promise<void> {
 
 export async function retryCustomerDeletionRecovery(id: string): Promise<boolean> {
   if (!isUuid(id)) return false;
-  const recoveryCol = recoveryCollection();
-  if (!recoveryCol) return false;
-  return withCustomerLock(id, async () => {
-    const state = await recoveryCol.findOne({ _id: id });
-    if (!state) return false;
+  const softCol = softStateRecoveryCollection();
+  const hardCol = recoveryCollection();
+  if (!softCol && !hardCol) return false;
 
-    const restored = await restoreDeletedRecords(
-      id,
-      state.customer,
-      state.payments,
-      state.remarks,
-      state.logs,
-    );
-    await recoveryCol.deleteOne({ _id: id });
-    return restored;
+  return withCustomerLock(id, async () => {
+    let processed = false;
+    if (softCol) {
+      const softState = await softCol.findOne({ _id: id });
+      if (softState) {
+        processed = await resolveSoftStateRecovery(id, softCol, softState);
+      }
+    }
+
+    if (hardCol) {
+      const hardState = await hardCol.findOne({ _id: id });
+      if (hardState) {
+        const restored = await restoreDeletedRecords(
+          id,
+          hardState.customer,
+          hardState.payments,
+          hardState.remarks,
+          hardState.logs,
+        );
+        if (!restored) {
+          return processed;
+        }
+        await hardCol.deleteOne({ _id: id });
+        return true;
+      }
+    }
+
+    return processed;
   });
 }
 
@@ -515,6 +986,7 @@ export async function expiringSoon(days: number, category?: string) {
   const endBound = parseDateOnly(future).getTime();
 
   const filter: FilterQuery<ICustomer> = {
+    deletedAt: null,
     isBroker: { $ne: true },
   };
   if (category) {
@@ -550,7 +1022,7 @@ export async function recomputeAmountPaid(
 ): Promise<{ paid: string; pending: string }> {
   return withCustomerLock(customerId, async () => {
     const aggregate = Payment.aggregate<{ total: any }>([
-      { $match: { customer: customerId } },
+      { $match: { customer: customerId, deletedAt: null } },
       { $group: { _id: null, total: { $sum: '$amount' } } },
     ]);
     if (session) aggregate.session(session);
@@ -562,7 +1034,9 @@ export async function recomputeAmountPaid(
       { session: session ?? undefined },
     );
 
-    const customer = await Customer.findById(customerId).session(session).lean<CustomerLike>();
+    const customer = await Customer.findOne({ _id: customerId, deletedAt: null })
+      .session(session)
+      .lean<CustomerLike>();
     return {
       paid: money(total),
       pending: customer ? pendingAmount(customer) : '0.00',
@@ -571,7 +1045,7 @@ export async function recomputeAmountPaid(
 }
 
 export async function customerPending(customerId: string): Promise<string> {
-  const customer = await Customer.findById(customerId).lean<CustomerLike>();
+  const customer = await Customer.findOne({ _id: customerId, deletedAt: null }).lean<CustomerLike>();
   if (!customer) return '0.00';
   return pendingAmount(customer);
 }

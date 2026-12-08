@@ -6,6 +6,7 @@ export interface IRemark {
   _id: string;
   customer: string;
   text: string;
+  deletedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -15,6 +16,7 @@ const remarkSchema = new Schema<IRemark>(
     _id: { type: String, default: () => randomUUID() },
     customer: { type: String, ref: 'Customer', required: true, index: true },
     text: { type: String, required: true, trim: true },
+    deletedAt: { type: Date, default: null, index: true },
   },
   {
     collection: 'remarks',

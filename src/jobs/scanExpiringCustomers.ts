@@ -17,12 +17,13 @@ export async function scanExpiringCustomers(days = 30): Promise<ScanResult> {
   const range = { $gte: parseDateOnly(today), $lte: parseDateOnly(windowEnd) };
 
   const flaggedResult = await Customer.updateMany(
-    { endDate: range, needsReminder: false },
+    { deletedAt: null, endDate: range, needsReminder: false },
     { needsReminder: true },
   );
 
   const clearedResult = await Customer.updateMany(
     {
+      deletedAt: null,
       needsReminder: true,
       $or: [{ endDate: { $lt: range.$gte } }, { endDate: { $gt: range.$lte } }, { endDate: null }],
     },

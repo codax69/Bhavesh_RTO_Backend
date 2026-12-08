@@ -26,6 +26,7 @@ export interface ICustomer {
   amountPaid: Types.Decimal128;
   notes: string | null;
   needsReminder: boolean;
+  deletedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -63,6 +64,7 @@ const customerSchema = new Schema<ICustomer>(
     },
     notes: { type: String, default: null },
     needsReminder: { type: Boolean, default: false },
+    deletedAt: { type: Date, default: null, index: true },
   },
   {
     collection: 'customers',
@@ -72,6 +74,7 @@ const customerSchema = new Schema<ICustomer>(
 );
 
 customerSchema.index({ createdAt: -1 });
+customerSchema.index({ deletedAt: 1, createdAt: -1 });
 customerSchema.index({ category: 1, isBroker: 1 });
 customerSchema.index({ endDate: 1, isBroker: 1 });
 

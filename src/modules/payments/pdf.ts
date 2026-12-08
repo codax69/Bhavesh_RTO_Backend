@@ -5,6 +5,7 @@ import PDFDocument from 'pdfkit';
 import { CATEGORY_LABELS, PAYMENT_METHOD_LABELS, SERVICE_LINE } from '../../config/constants.js';
 import { dec } from '../../utils/money.js';
 import { dateOnly, formatDdMmYyyy, todayIso } from '../../utils/dates.js';
+import { extractCustomerServices } from '../customers/serializers.js';
 
 type AnyRecord = Record<string, any>;
 
@@ -264,10 +265,27 @@ function drawTable(
   rows: string[][],
   widths: number[],
   align: Array<'left' | 'center' | 'right'>,
+  options: { boldLastCol?: boolean; wrap?: boolean } = {},
 ): void {
+  const { boldLastCol = true, wrap = false } = options;
   const headerHeight = 24;
-  const rowHeight = 22;
+  const minRowHeight = 22;
   const totalWidth = widths.reduce((sum, width) => sum + width, 0);
+
+  const measureRowHeight = (row: string[]): number => {
+    if (!wrap) return minRowHeight;
+    let maxTextHeight = 0;
+    row.forEach((cell, column) => {
+      const text = String(cell ?? '—');
+      const isAmountCol = boldLastCol && column === row.length - 1;
+      const height = doc
+        .font(isAmountCol ? fonts.bold : fonts.regular)
+        .fontSize(8.6)
+        .heightOfString(text, { width: widths[column] - 12 });
+      if (height > maxTextHeight) maxTextHeight = height;
+    });
+    return Math.max(minRowHeight, Math.ceil(maxTextHeight) + 12);
+  };
 
   const drawTableHeader = (topY: number): number => {
     doc.save();
@@ -289,8 +307,9 @@ function drawTable(
     return topY + headerHeight;
   };
 
-  const strokeSegmentGrid = (topY: number, rowCount: number): void => {
-    const segmentHeight = headerHeight + rowCount * rowHeight;
+  const strokeSegmentGrid = (topY: number, rowHeights: number[]): void => {
+    const bodyHeight = rowHeights.reduce((sum, h) => sum + h, 0);
+    const segmentHeight = headerHeight + bodyHeight;
     doc.save();
     doc.strokeColor(BORDER).lineWidth(0.6).rect(MARGIN, topY, totalWidth, segmentHeight).stroke();
 
@@ -299,56 +318,58 @@ function drawTable(
       lineX += widths[i];
       doc.moveTo(lineX, topY).lineTo(lineX, topY + segmentHeight).stroke();
     }
-    for (let i = 1; i <= rowCount; i += 1) {
-      const y = topY + headerHeight + (i - 1) * rowHeight;
-      doc.moveTo(MARGIN, y).lineTo(MARGIN + totalWidth, y).stroke();
+    let lineY = topY + headerHeight;
+    for (const rowH of rowHeights) {
+      doc.moveTo(MARGIN, lineY).lineTo(MARGIN + totalWidth, lineY).stroke();
+      lineY += rowH;
     }
     doc.restore();
   };
 
+  const firstRowHeight = rows.length ? measureRowHeight(rows[0]) : 0;
   // Reserve at least the header and first row on the current page.
-  ensureSpace(doc, headerHeight + (rows.length ? rowHeight : 0) + 8);
+  ensureSpace(doc, headerHeight + firstRowHeight + 8);
   let segmentTop = doc.y;
   let rowY = drawTableHeader(segmentTop);
-  let rowsInSegment = 0;
+  let segmentHeights: number[] = [];
 
   rows.forEach((row, rowIndex) => {
-    if (rowY + rowHeight > BOTTOM_LIMIT) {
-      strokeSegmentGrid(segmentTop, rowsInSegment);
+    const currentRowHeight = measureRowHeight(row);
+    if (rowY + currentRowHeight > BOTTOM_LIMIT) {
+      strokeSegmentGrid(segmentTop, segmentHeights);
       doc.addPage();
       doc.y = 58;
       segmentTop = doc.y;
       rowY = drawTableHeader(segmentTop);
-      rowsInSegment = 0;
+      segmentHeights = [];
     }
 
     if (rowIndex % 2 === 0) {
       doc.save();
-      doc.fillColor(LIGHT).rect(MARGIN, rowY, totalWidth, rowHeight).fill();
+      doc.fillColor(LIGHT).rect(MARGIN, rowY, totalWidth, currentRowHeight).fill();
       doc.restore();
     }
 
     let cellX = MARGIN;
     row.forEach((cell, column) => {
-      const isAmountCol = column === row.length - 1;
+      const isAmountCol = boldLastCol && column === row.length - 1;
       doc
         .fillColor(DARK)
         .font(isAmountCol ? fonts.bold : fonts.regular)
         .fontSize(8.6)
-        .text(String(cell ?? '—'), cellX + 6, rowY + 7, {
+        .text(String(cell ?? '—'), cellX + 6, rowY + 6.5, {
           width: widths[column] - 12,
           align: align[column],
-          height: rowHeight - 8,
-          ellipsis: true,
+          ...(wrap ? {} : { height: currentRowHeight - 8, ellipsis: true }),
         });
       cellX += widths[column];
     });
 
-    rowY += rowHeight;
-    rowsInSegment += 1;
+    rowY += currentRowHeight;
+    segmentHeights.push(currentRowHeight);
   });
 
-  strokeSegmentGrid(segmentTop, rowsInSegment);
+  strokeSegmentGrid(segmentTop, segmentHeights);
   doc.y = rowY + 14;
 }
 
@@ -504,27 +525,127 @@ export async function generatePdfReceipt(
         preparedBy: adminName,
       });
 
+      const services = extractCustomerServices(customer);
+      const isBroker = Boolean(customer.isBroker);
+      const primaryServiceCount = services.length || 1;
+      const brokerDetails =
+        customer.serviceDetails &&
+        typeof customer.serviceDetails === 'object' &&
+        customer.serviceDetails.broker &&
+        typeof customer.serviceDetails.broker === 'object'
+          ? customer.serviceDetails.broker
+          : {};
+      const brokerRto = String(brokerDetails.rto_name ?? customer.rtoName ?? '').trim() || '—';
+      const brokerAgent = String(brokerDetails.rto_agent_name ?? customer.rtoAgentName ?? '').trim() || '—';
+      const brokerAppNo = String(brokerDetails.application_number ?? customer.applicationNumber ?? '').trim() || '—';
+      const brokerCity = String(brokerDetails.city ?? customer.city ?? '').trim() || '—';
+      const brokerWorkDate = formatDdMmYyyy(brokerDetails.date_of_work ?? customer.dateOfWork ?? customer.startDate);
+
       sectionHeading(doc, fonts, 'BILLED TO / CUSTOMER DETAILS');
-      drawInfoBox(doc, fonts, [
-        {
-          label: 'Customer Name',
-          value: customer.name || '—',
-          label2: 'Contact',
-          value2: customer.contactNumber || '—',
-        },
-        {
-          label: 'Category',
-          value: categoryLabel(customer.category),
-          label2: 'Vehicle No.',
-          value2: customer.vehicleNumber || '—',
-        },
-        {
-          label: 'Start Date',
-          value: formatDdMmYyyy(customer.startDate),
-          label2: 'Expiry Date',
-          value2: formatDdMmYyyy(customer.endDate),
-        },
-      ]);
+      drawInfoBox(
+        doc,
+        fonts,
+        isBroker
+          ? [
+              {
+                label: 'Customer Name',
+                value: customer.name || '—',
+                label2: 'Contact',
+                value2: customer.contactNumber || '—',
+              },
+              {
+                label: 'Broker',
+                value: customer.brokerName || '—',
+                label2: 'Vehicle No.',
+                value2: customer.vehicleNumber || '—',
+              },
+              {
+                label: 'RTO Office',
+                value: brokerRto,
+                label2: 'RTO Agent',
+                value2: brokerAgent,
+              },
+              {
+                label: 'App No.',
+                value: brokerAppNo,
+                label2: 'City',
+                value2: brokerCity,
+              },
+              {
+                label: 'Work Date',
+                value: brokerWorkDate,
+                label2: 'Services',
+                value2: `${primaryServiceCount} ${primaryServiceCount === 1 ? 'Service' : 'Services'}`,
+              },
+            ]
+          : [
+              {
+                label: 'Customer Name',
+                value: customer.name || '—',
+                label2: 'Contact',
+                value2: customer.contactNumber || '—',
+              },
+              {
+                label: 'Services Used',
+                value: `${primaryServiceCount} ${primaryServiceCount === 1 ? 'Service' : 'Services'} (${categoryLabel(customer.category)})`,
+                label2: 'Vehicle No.',
+                value2: customer.vehicleNumber || '—',
+              },
+              {
+                label: 'Start Date',
+                value: formatDdMmYyyy(customer.startDate),
+                label2: 'Expiry Date',
+                value2: formatDdMmYyyy(customer.endDate),
+              },
+            ],
+      );
+
+      sectionHeading(doc, fonts, 'SERVICES USED');
+      if (isBroker) {
+        const serviceRows = services.length
+          ? services.map((entry, index) => [
+              String(index + 1),
+              entry.label,
+              formatDdMmYyyy(entry.start_date),
+            ])
+          : [['1', 'Broker', brokerWorkDate]];
+        drawTable(
+          doc,
+          fonts,
+          ['#', 'Service', 'Work Date'],
+          serviceRows,
+          [40, CONTENT_WIDTH - 40 - 120, 120],
+          ['center', 'left', 'center'],
+          { boldLastCol: false, wrap: true },
+        );
+      } else {
+        const serviceRows = services.length
+          ? services.map((entry, index) => [
+              String(index + 1),
+              entry.label,
+              formatDdMmYyyy(entry.start_date),
+              formatDdMmYyyy(entry.end_date),
+              entry.details || '—',
+            ])
+          : [
+              [
+                '1',
+                categoryLabel(customer.category),
+                formatDdMmYyyy(customer.startDate),
+                formatDdMmYyyy(customer.endDate),
+                '—',
+              ],
+            ];
+        drawTable(
+          doc,
+          fonts,
+          ['#', 'Service', 'Start Date', 'Expiry Date', 'Details'],
+          serviceRows,
+          [32, 108, 86, 86, CONTENT_WIDTH - 32 - 108 - 86 - 86],
+          ['center', 'left', 'center', 'center', 'left'],
+          { boldLastCol: false, wrap: true },
+        );
+      }
 
       sectionHeading(doc, fonts, 'PAYMENT HISTORY');
       const paymentRows = payments.map((payment, index) => [

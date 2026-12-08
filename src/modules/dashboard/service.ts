@@ -1,5 +1,7 @@
 import type { Request } from 'express';
+import type { ClientSession } from 'mongoose';
 import { DASHBOARD_CATEGORIES, BROKER_CATEGORIES } from '../../config/constants.js';
+import { withOptionalTransaction } from '../../db/transaction.js';
 import { Customer } from '../../models/Customer.js';
 import { ManualReceipt } from '../../models/ManualReceipt.js';
 import { Payment } from '../../models/Payment.js';
@@ -69,6 +71,7 @@ function periodFilter(field: string, { year, month }: YearMonth): AnyRecord {
 
 function customerFilter(isBroker: boolean, period: YearMonth): AnyRecord {
   return {
+    deletedAt: null,
     isBroker,
     ...periodFilter('startDate', period),
   };
@@ -167,7 +170,7 @@ function customerOverallTotals(customers: AnyRecord[]) {
 }
 
 export async function dashboardSummary() {
-  const customers = await Customer.find({ isBroker: { $ne: true } }).lean<AnyRecord[]>();
+  const customers = await Customer.find({ deletedAt: null, isBroker: { $ne: true } }).lean<AnyRecord[]>();
   const stats = emptyStats(DASHBOARD_CATEGORIES);
   const years = new Set<number>();
 
@@ -225,14 +228,19 @@ export async function dashboardSummary() {
  * start_date (not the payment date), which is how the dashboard has always
  * bucketed collection.
  */
-async function paymentTotalsByCustomer(customerIds: string[]): Promise<Map<string, ReturnType<typeof dec>>> {
+async function paymentTotalsByCustomer(
+  customerIds: string[],
+  session: ClientSession | null = null,
+): Promise<Map<string, ReturnType<typeof dec>>> {
   const totals = new Map<string, ReturnType<typeof dec>>();
   if (!customerIds.length) return totals;
 
-  const rows = await Payment.aggregate<{ _id: string; total: any }>([
-    { $match: { customer: { $in: customerIds } } },
+  const aggregate = Payment.aggregate<{ _id: string; total: any }>([
+    { $match: { customer: { $in: customerIds }, deletedAt: null } },
     { $group: { _id: '$customer', total: { $sum: '$amount' } } },
   ]);
+  if (session) aggregate.session(session);
+  const rows = await aggregate;
 
   for (const row of rows) {
     totals.set(row._id, dec(row.total));
@@ -240,11 +248,66 @@ async function paymentTotalsByCustomer(customerIds: string[]): Promise<Map<strin
   return totals;
 }
 
+function customerSnapshotSignature(customers: AnyRecord[], totals: Map<string, ReturnType<typeof dec>>): string {
+  return customers
+    .map((c) => {
+      const id = String(c._id);
+      const start = c.startDate instanceof Date ? c.startDate.getTime() : '';
+      const updated = c.updatedAt instanceof Date ? c.updatedAt.getTime() : '';
+      const total = totals.get(id)?.toFixed(2) ?? '0.00';
+      return `${id}:${start}:${updated}:${total}`;
+    })
+    .sort()
+    .join('|');
+}
+
+async function readCollectionSnapshot(isBroker: boolean, period: YearMonth): Promise<{
+  customers: AnyRecord[];
+  byCustomer: Map<string, ReturnType<typeof dec>>;
+  manualReceipts: AnyRecord[];
+}> {
+  return withOptionalTransaction(async (session) => {
+    const filter = customerFilter(isBroker, period);
+    if (session) {
+      const customers = await Customer.find(filter).session(session).lean<AnyRecord[]>();
+      const byCustomer = await paymentTotalsByCustomer(
+        customers.map((customer) => customer._id),
+        session,
+      );
+      const manualReceipts = isBroker
+        ? []
+        : await ManualReceipt.find(manualFilter(period)).session(session).lean<AnyRecord[]>();
+      return { customers, byCustomer, manualReceipts };
+    }
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const customers = await Customer.find(filter).lean<AnyRecord[]>();
+      const ids = customers.map((customer) => customer._id);
+      const byCustomer = await paymentTotalsByCustomer(ids, null);
+      const manualReceipts = isBroker
+        ? []
+        : await ManualReceipt.find(manualFilter(period)).lean<AnyRecord[]>();
+
+      const verifyCustomers = await Customer.find(filter, { _id: 1, startDate: 1, updatedAt: 1 }).lean<AnyRecord[]>();
+      const verifyTotals = await paymentTotalsByCustomer(
+        verifyCustomers.map((customer) => customer._id),
+        null,
+      );
+      if (
+        customerSnapshotSignature(customers, byCustomer) ===
+        customerSnapshotSignature(verifyCustomers, verifyTotals)
+      ) {
+        return { customers, byCustomer, manualReceipts };
+      }
+    }
+
+    throw new ApiError(409, 'Collection data changed concurrently. Please retry.');
+  });
+}
+
 export async function monthlyCollection(period: YearMonth) {
   const { year, month } = period;
-  const customers = await Customer.find(customerFilter(false, period)).lean<AnyRecord[]>();
-  const byCustomer = await paymentTotalsByCustomer(customers.map((customer) => customer._id));
-  const manualReceipts = await ManualReceipt.find(manualFilter(period)).lean<AnyRecord[]>();
+  const { customers, byCustomer, manualReceipts } = await readCollectionSnapshot(false, period);
 
   if (month !== null) {
     const y = year ?? localYear();
@@ -383,7 +446,7 @@ function monthlyCountSeries(byKey: Map<string, number>, year: number | null) {
 // ─── Broker-scoped dashboard ───────────────────────────────────────────────
 
 export async function brokerDashboardSummary() {
-  const customers = await Customer.find({ isBroker: true }).lean<AnyRecord[]>();
+  const customers = await Customer.find({ deletedAt: null, isBroker: true }).lean<AnyRecord[]>();
   const stats = emptyStats(BROKER_CATEGORIES);
   const years = new Set<number>();
 
@@ -417,8 +480,7 @@ export async function brokerDashboardSummary() {
 
 export async function brokerMonthlyCollection(period: YearMonth) {
   const { year, month } = period;
-  const customers = await Customer.find(customerFilter(true, period)).lean<AnyRecord[]>();
-  const byCustomer = await paymentTotalsByCustomer(customers.map((customer) => customer._id));
+  const { customers, byCustomer } = await readCollectionSnapshot(true, period);
 
   if (month !== null) {
     const y = year ?? localYear();

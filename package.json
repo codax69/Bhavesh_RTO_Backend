@@ -17,6 +17,7 @@
     "test": "tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "scan-expiring": "tsx src/scripts/scanExpiring.ts",
+    "recover:customer": "tsx src/scripts/recoverCustomer.ts",
     "seed:admin": "tsx src/scripts/seedAdmin.ts",
     "seed:all": "tsx src/scripts/seedAll.ts"
   },

@@ -3,14 +3,18 @@ import { withCustomerLock } from '../../db/transaction.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { ApiError } from '../../utils/errors.js';
 import { isUuid } from '../../utils/uuid.js';
-import { sendReminder, serializeMessageLog } from '../reminders/service.js';
+import { previewReminder, sendReminder, serializeMessageLog } from '../reminders/service.js';
 import {
   createCustomer,
   deleteCustomer,
   expiringSoon,
   getCustomerOr404,
   listCustomers,
+  listTrashedCustomers,
+  permanentlyDeleteCustomer,
+  restoreCustomer,
   retrieveCustomer,
+  retryCustomerDeletionRecovery,
   updateCustomer,
 } from './service.js';
 
@@ -20,6 +24,13 @@ export const getCustomers = asyncHandler(async (req: Request, res: Response) => 
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
   res.json(await listCustomers(req, req.query as never));
+});
+
+export const getTrashedCustomers = asyncHandler(async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.json(await listTrashedCustomers(req, req.query as never));
 });
 
 export const postCustomer = asyncHandler(async (req: Request, res: Response) => {
@@ -46,7 +57,35 @@ export const patchCustomer = asyncHandler(async (req: Request, res: Response) =>
 
 export const removeCustomer = asyncHandler(async (req: Request, res: Response) => {
   await deleteCustomer(req.params.id);
-  res.json({ success: true, message: 'Customer deleted.' });
+  res.json({ success: true, message: 'Customer moved to trash.' });
+});
+
+export const postRestoreCustomer = asyncHandler(async (req: Request, res: Response) => {
+  res.json(await restoreCustomer(req.params.id));
+});
+
+export const removeCustomerPermanently = asyncHandler(async (req: Request, res: Response) => {
+  await permanentlyDeleteCustomer(req.params.id);
+  res.json({ success: true, message: 'Customer permanently deleted.' });
+});
+
+export const postRecoverCustomer = asyncHandler(async (req: Request, res: Response) => {
+  if (!isUuid(req.params.id)) throw new ApiError(404, 'Not found.');
+  const recovered = await retryCustomerDeletionRecovery(req.params.id);
+  if (!recovered) {
+    throw new ApiError(404, 'No pending recovery state found for this customer.');
+  }
+  res.json({ success: true, recovered: true, message: 'Customer recovery completed.' });
+});
+
+export const getReminderPreview = asyncHandler(async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  const customer = await getCustomerOr404(req.params.id);
+  const category = (req.query as { category?: string })?.category;
+  res.json({
+    success: true,
+    data: await previewReminder(customer, category),
+  });
 });
 
 export const postSendReminder = asyncHandler(async (req: Request, res: Response) => {
@@ -55,7 +94,7 @@ export const postSendReminder = asyncHandler(async (req: Request, res: Response)
     req.params.id,
     async () => {
       const cust = await getCustomerOr404(req.params.id);
-      const result = await sendReminder(cust, req.body?.category);
+      const result = await sendReminder(cust, req.body?.category, req.body?.message);
       return { customer: cust, ...result };
     },
   );

@@ -159,6 +159,17 @@ export const customerListQuerySchema = z.object({
     .transform((value) => Math.min(value, 10000)),
 });
 
+export const trashListQuerySchema = z.object({
+  search: z.string().trim().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  page_size: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .default(20)
+    .transform((value) => Math.min(value, 10000)),
+});
+
 export const expiringSoonQuerySchema = z.object({
   days: z
     .preprocess(
@@ -173,9 +184,18 @@ export const expiringSoonQuerySchema = z.object({
   category: z.string().trim().optional(),
 });
 
+export const reminderPreviewQuerySchema = z.object({
+  category: categoryField.optional(),
+});
+
 export const sendReminderSchema = z
   .object({
     category: categoryField.optional(),
+    message: z
+      .string()
+      .max(4096, 'Message must be at most 4096 characters.')
+      .refine((message) => message.trim().length > 0, 'Message cannot be empty.')
+      .optional(),
   })
   .optional()
   .transform((value) => value || {});

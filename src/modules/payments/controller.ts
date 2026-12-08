@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import { currentAdmin } from '../../middleware/auth.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
-import { sendReceiptViaWhatsApp } from '../reminders/service.js';
+import { previewReceiptWhatsApp, sendReceiptViaWhatsApp } from '../reminders/service.js';
 import {
   customerPdf,
   customerReceipt,
@@ -51,8 +51,20 @@ export const getManualReceiptPdf = asyncHandler(async (req: Request, res: Respon
   sendPdf(res, pdf, filename);
 });
 
+export const getManualReceiptWhatsAppPreview = asyncHandler(async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.json({
+    success: true,
+    data: await previewReceiptWhatsApp('manual', req.params.receiptId),
+  });
+});
+
 export const postSendManualReceiptWhatsApp = asyncHandler(async (req: Request, res: Response) => {
-  const [success, message] = await sendReceiptViaWhatsApp('manual', req.params.receiptId);
+  const [success, message] = await sendReceiptViaWhatsApp(
+    'manual',
+    req.params.receiptId,
+    req.body?.message,
+  );
   res.status(success ? 200 : 400).json({ success, message });
 });
 
@@ -69,7 +81,19 @@ export const getCustomerReceiptPdf = asyncHandler(async (req: Request, res: Resp
   sendPdf(res, pdf, filename);
 });
 
+export const getCustomerReceiptWhatsAppPreview = asyncHandler(async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.json({
+    success: true,
+    data: await previewReceiptWhatsApp('customer', req.params.customerId),
+  });
+});
+
 export const postSendCustomerReceiptWhatsApp = asyncHandler(async (req: Request, res: Response) => {
-  const [success, message] = await sendReceiptViaWhatsApp('customer', req.params.customerId);
+  const [success, message] = await sendReceiptViaWhatsApp(
+    'customer',
+    req.params.customerId,
+    req.body?.message,
+  );
   res.status(success ? 200 : 400).json({ success, message });
 });

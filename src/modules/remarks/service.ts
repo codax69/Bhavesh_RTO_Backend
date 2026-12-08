@@ -21,19 +21,29 @@ function serializeRemark(remark: AnyRecord) {
   };
 }
 
+function hasActiveParentCustomer(remark: AnyRecord): boolean {
+  return Boolean(
+    remark.customer &&
+      typeof remark.customer === 'object' &&
+      (remark.customer.deletedAt === null || remark.customer.deletedAt === undefined),
+  );
+}
+
 async function remarkOr404(id: string): Promise<AnyRecord> {
   if (!isUuid(id)) throw new ApiError(404, 'Remark not found.');
-  const remark = await Remark.findById(id).populate('customer', 'name vehicleNumber').lean<AnyRecord>();
-  if (!remark) throw new ApiError(404, 'Remark not found.');
+  const remark = await Remark.findOne({ _id: id, deletedAt: null })
+    .populate('customer', 'name vehicleNumber deletedAt')
+    .lean<AnyRecord>();
+  if (!remark || !hasActiveParentCustomer(remark)) throw new ApiError(404, 'Remark not found.');
   return remark;
 }
 
 export async function listRemarks() {
-  const remarks = await Remark.find({})
+  const remarks = await Remark.find({ deletedAt: null })
     .sort({ createdAt: -1 })
-    .populate('customer', 'name vehicleNumber')
+    .populate('customer', 'name vehicleNumber deletedAt')
     .lean<AnyRecord[]>();
-  const data = remarks.map(serializeRemark);
+  const data = remarks.filter(hasActiveParentCustomer).map(serializeRemark);
   return { success: true, total: data.length, data };
 }
 
@@ -48,7 +58,7 @@ function withCustomerLocks<T>(customerIds: string[], work: () => Promise<T>): Pr
 
 export async function createRemark(input: { customer: string; text: string }) {
   return withCustomerLock(input.customer, async () => {
-    if (!(await Customer.exists({ _id: input.customer }))) {
+    if (!(await Customer.exists({ _id: input.customer, deletedAt: null }))) {
       throw new ApiError(400, 'customer: Customer not found.', {
         customer: ['Customer not found.'],
       });
@@ -73,20 +83,24 @@ export async function updateRemark(
   if (!isUuid(id)) throw new ApiError(404, 'Remark not found.');
 
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const existing = await Remark.findById(id).lean<AnyRecord>();
+    const existing = await Remark.findOne({ _id: id, deletedAt: null }).lean<AnyRecord>();
     if (!existing) throw new ApiError(404, 'Remark not found.');
 
     const ownerCustomerId = String(existing.customer);
     const lockIds = input.customer ? [ownerCustomerId, input.customer] : [ownerCustomerId];
 
     const result = await withCustomerLocks(lockIds, async () => {
-      const current = await Remark.findById(id).lean<AnyRecord>();
+      const current = await Remark.findOne({ _id: id, deletedAt: null }).lean<AnyRecord>();
       if (!current) throw new ApiError(404, 'Remark not found.');
       if (String(current.customer) !== ownerCustomerId) {
         return null;
       }
 
-      if (input.customer && !(await Customer.exists({ _id: input.customer }))) {
+      if (!(await Customer.exists({ _id: ownerCustomerId, deletedAt: null }))) {
+        throw new ApiError(404, 'Remark not found.');
+      }
+
+      if (input.customer && !(await Customer.exists({ _id: input.customer, deletedAt: null }))) {
         throw new ApiError(400, 'customer: Customer not found.', {
           customer: ['Customer not found.'],
         });
@@ -96,7 +110,7 @@ export async function updateRemark(
       if (input.customer !== undefined) updates.customer = input.customer;
       if (input.text !== undefined) updates.text = input.text;
 
-      const remark = await Remark.findByIdAndUpdate(id, { $set: updates }, { new: true })
+      const remark = await Remark.findOneAndUpdate({ _id: id, deletedAt: null }, { $set: updates }, { new: true })
         .populate('customer', 'name vehicleNumber')
         .lean<AnyRecord>();
 
@@ -115,12 +129,12 @@ export async function deleteRemark(id: string) {
   if (!isUuid(id)) throw new ApiError(404, 'Remark not found.');
 
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const existing = await Remark.findById(id).lean<AnyRecord>();
+    const existing = await Remark.findOne({ _id: id, deletedAt: null }).lean<AnyRecord>();
     if (!existing) throw new ApiError(404, 'Remark not found.');
 
     const ownerCustomerId = String(existing.customer);
     const deleted = await withCustomerLock(ownerCustomerId, async () => {
-      const current = await Remark.findById(id).lean<AnyRecord>();
+      const current = await Remark.findOne({ _id: id, deletedAt: null }).lean<AnyRecord>();
       if (!current) throw new ApiError(404, 'Remark not found.');
       if (String(current.customer) !== ownerCustomerId) {
         return false;

@@ -11,6 +11,7 @@ export interface IPayment {
   paymentDate: Date;
   method: string | null;
   receiptNumber: string;
+  deletedAt: Date | null;
   createdAt: Date;
 }
 
@@ -22,6 +23,7 @@ const paymentSchema = new Schema<IPayment>(
     paymentDate: { type: Date, required: true, default: todayDate },
     method: { type: String, enum: [...PAYMENT_METHODS], default: null },
     receiptNumber: { type: String, required: true, unique: true, maxlength: 30 },
+    deletedAt: { type: Date, default: null, index: true },
     createdAt: { type: Date, default: Date.now },
   },
   { collection: 'payments', versionKey: false },

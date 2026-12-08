@@ -84,5 +84,16 @@ export const manualReceiptSchema = z.object({
 
 export const manualReceiptUpdateSchema = manualReceiptSchema;
 
+export const sendReceiptWhatsAppSchema = z
+  .object({
+    message: z
+      .string()
+      .max(1024, 'WhatsApp caption must be at most 1024 characters.')
+      .refine((message) => message.trim().length > 0, 'Caption cannot be empty.')
+      .optional(),
+  })
+  .optional()
+  .transform((value) => value || {});
+
 export type RecordPaymentInput = z.infer<typeof recordPaymentSchema>;
 export type ManualReceiptInput = z.infer<typeof manualReceiptSchema>;
