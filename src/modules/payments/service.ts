@@ -132,11 +132,9 @@ export async function overallReceipts() {
         ? PAYMENT_METHOD_LABELS[latest.method as keyof typeof PAYMENT_METHOD_LABELS] || latest.method
         : null;
 
-    if (!isBroker) {
-      grandTotal = grandTotal.plus(total);
-      grandPaid = grandPaid.plus(paid);
-      grandPending = grandPending.plus(pending);
-    }
+    grandTotal = grandTotal.plus(total);
+    grandPaid = grandPaid.plus(paid);
+    grandPending = grandPending.plus(pending);
 
     rows.push({
       id: customer._id,

@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import PDFDocument from 'pdfkit';
 import { CATEGORY_LABELS, PAYMENT_METHOD_LABELS, SERVICE_LINE } from '../../config/constants.js';
 import { dec } from '../../utils/money.js';
@@ -10,8 +12,22 @@ const NAVY = '#1e3a5f';
 const GOLD = '#eab308';
 const DARK = '#0f172a';
 const MUTED = '#64748b';
-const BORDER = '#e2e8f0';
+const BORDER = '#cbd5e1';
 const LIGHT = '#f8fafc';
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const LOGO_CANDIDATES = [
+  path.resolve(MODULE_DIR, '../../../assets/logo-white.png'),
+  path.resolve(MODULE_DIR, '../../../../frontend/dist/logo-white.png'),
+  path.resolve(MODULE_DIR, '../../../../frontend/public/logo-white.png'),
+];
+
+function findLogoPath(): string | null {
+  for (const candidate of LOGO_CANDIDATES) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
 
 const PAGE_WIDTH = 595.28;
 const PAGE_HEIGHT = 841.89;
@@ -114,9 +130,17 @@ function ensureSpace(doc: PDFKit.PDFDocument, needed: number): void {
 }
 
 function sectionHeading(doc: PDFKit.PDFDocument, fonts: FontSet, text: string): void {
-  ensureSpace(doc, 24);
-  doc.fillColor(NAVY).font(fonts.bold).fontSize(11).text(text, MARGIN, doc.y);
-  doc.y += 5;
+  ensureSpace(doc, 28);
+  const y = doc.y;
+  doc.save();
+  doc.fillColor(GOLD).rect(MARGIN, y + 1, 3, 12).fill();
+  doc.restore();
+  doc.fillColor(NAVY).font(fonts.bold).fontSize(10).text(text, MARGIN + 9, y + 1);
+  const lineY = y + 17;
+  doc.save();
+  doc.strokeColor('#e2e8f0').lineWidth(0.7).moveTo(MARGIN, lineY).lineTo(MARGIN + CONTENT_WIDTH, lineY).stroke();
+  doc.restore();
+  doc.y = lineY + 8;
 }
 
 function drawHeader(
@@ -124,54 +148,63 @@ function drawHeader(
   fonts: FontSet,
   meta: { receiptNo: string; issuedOn: string; preparedBy: string },
 ): void {
-  const top = 42;
-  const height = 88;
+  const top = 40;
+  const height = 92;
 
   doc.save();
   doc.fillColor(NAVY).rect(MARGIN, top, CONTENT_WIDTH, height).fill();
-  doc.fillColor(GOLD).rect(MARGIN, top + height, CONTENT_WIDTH, 2.5).fill();
+  doc.fillColor(GOLD).rect(MARGIN, top + height, CONTENT_WIDTH, 3).fill();
   doc.restore();
 
-  // Logo chip
+  // Brand logo card
+  const logoBoxX = MARGIN + 14;
+  const logoBoxY = top + 12;
+  const logoBoxSize = 68;
   doc.save();
-  doc.circle(MARGIN + 27, top + 32, 16).fillAndStroke('#ffffff', GOLD);
+  doc.roundedRect(logoBoxX, logoBoxY, logoBoxSize, logoBoxSize, 8).fillAndStroke('#ffffff', GOLD);
   doc.restore();
-  doc
-    .fillColor(NAVY)
-    .font(fonts.bold)
-    .fontSize(13)
-    .text('BS', MARGIN + 14, top + 26, { width: 26, align: 'center' });
 
-  doc.fillColor('#ffffff').font(fonts.bold).fontSize(19).text('Bhavesh Solanki', MARGIN + 54, top + 12);
+  const logoPath = findLogoPath();
+  if (logoPath) {
+    doc.image(logoPath, logoBoxX + 3, logoBoxY + 3, {
+      fit: [logoBoxSize - 6, logoBoxSize - 6],
+      align: 'center',
+      valign: 'center',
+    });
+  }
+
+  const brandX = MARGIN + 94;
+  doc.fillColor('#ffffff').font(fonts.bold).fontSize(19).text('Bhavesh Solanki', brandX, top + 16);
   doc
     .fillColor('#cbd5e1')
     .font(fonts.regular)
     .fontSize(9.5)
-    .text('RTO & Insurance Advisor', MARGIN + 54, top + 36);
+    .text('RTO & Insurance Advisor', brandX, top + 40);
   doc
     .fillColor(GOLD)
     .font(fonts.bold)
     .fontSize(10)
-    .text('+91 8866787500', MARGIN + 54, top + 51);
+    .text('Mob: +91 8866787500', brandX, top + 56);
 
-  const rightX = MARGIN + CONTENT_WIDTH - 190;
+  const rightWidth = 185;
+  const rightX = MARGIN + CONTENT_WIDTH - rightWidth - 14;
   doc
     .fillColor(GOLD)
     .font(fonts.bold)
-    .fontSize(13)
-    .text('PAYMENT RECEIPT', rightX, top + 13, { width: 180, align: 'right' });
+    .fontSize(13.5)
+    .text('PAYMENT RECEIPT', rightX, top + 15, { width: rightWidth, align: 'right' });
   doc
     .fillColor('#e2e8f0')
     .font(fonts.regular)
-    .fontSize(8.5)
+    .fontSize(8.6)
     .text(
       `Receipt No: ${meta.receiptNo}\nIssued On: ${meta.issuedOn}\nPrepared by: ${meta.preparedBy}`,
       rightX,
-      top + 35,
-      { width: 180, align: 'right', lineGap: 2 },
+      top + 38,
+      { width: rightWidth, align: 'right', lineGap: 2.5 },
     );
 
-  doc.y = top + height + 14;
+  doc.y = top + height + 18;
 }
 
 interface InfoRow {
@@ -182,10 +215,10 @@ interface InfoRow {
 }
 
 function drawInfoBox(doc: PDFKit.PDFDocument, fonts: FontSet, rows: InfoRow[]): void {
-  const widths = [82, 170, 82, CONTENT_WIDTH - 82 - 170 - 82];
-  const rowHeight = 26;
+  const widths = [104, 154, 100, CONTENT_WIDTH - 104 - 154 - 100];
+  const rowHeight = 27;
   const height = rows.length * rowHeight;
-  ensureSpace(doc, height + 10);
+  ensureSpace(doc, height + 14);
   const top = doc.y;
 
   doc.save();
@@ -203,7 +236,7 @@ function drawInfoBox(doc: PDFKit.PDFDocument, fonts: FontSet, rows: InfoRow[]): 
   doc.restore();
 
   rows.forEach((row, index) => {
-    const y = top + index * rowHeight + 8;
+    const y = top + index * rowHeight + 8.5;
     const values = [row.label, row.value, row.label2, row.value2];
     let cellX = MARGIN + 9;
     values.forEach((value, column) => {
@@ -211,9 +244,9 @@ function drawInfoBox(doc: PDFKit.PDFDocument, fonts: FontSet, rows: InfoRow[]): 
       doc
         .fillColor(isLabel ? NAVY : DARK)
         .font(isLabel ? fonts.bold : fonts.regular)
-        .fontSize(9.3)
+        .fontSize(isLabel ? 8.8 : 9.2)
         .text(String(value ?? '—'), cellX, y, {
-          width: widths[column] - 16,
+          width: widths[column] - 14,
           height: rowHeight - 10,
           ellipsis: true,
         });
@@ -221,7 +254,7 @@ function drawInfoBox(doc: PDFKit.PDFDocument, fonts: FontSet, rows: InfoRow[]): 
     });
   });
 
-  doc.y = top + height + 14;
+  doc.y = top + height + 16;
 }
 
 function drawTable(
@@ -297,12 +330,13 @@ function drawTable(
 
     let cellX = MARGIN;
     row.forEach((cell, column) => {
+      const isAmountCol = column === row.length - 1;
       doc
         .fillColor(DARK)
-        .font(fonts.regular)
+        .font(isAmountCol ? fonts.bold : fonts.regular)
         .fontSize(8.6)
-        .text(String(cell ?? '—'), cellX + 5, rowY + 7, {
-          width: widths[column] - 10,
+        .text(String(cell ?? '—'), cellX + 6, rowY + 7, {
+          width: widths[column] - 12,
           align: align[column],
           height: rowHeight - 8,
           ellipsis: true,
@@ -321,68 +355,104 @@ function drawTable(
 function drawSummary(
   doc: PDFKit.PDFDocument,
   fonts: FontSet,
-  items: Array<{ label: string; value: string; bg: string; color: string }>,
+  items: Array<{ label: string; value: string; bg: string; color: string; accent: string }>,
+  pendingAmount: unknown,
 ): void {
-  const height = 52;
-  ensureSpace(doc, height + 14);
+  const height = 56;
+  ensureSpace(doc, height + 40);
   const top = doc.y;
-  const gap = 4;
+  const gap = 10;
   const width = (CONTENT_WIDTH - gap * 2) / 3;
 
   items.forEach((item, index) => {
     const x = MARGIN + index * (width + gap);
     doc.save();
+    doc.roundedRect(x, top, width, height, 5).clip();
     doc.fillColor(item.bg).rect(x, top, width, height).fill();
-    doc.strokeColor(BORDER).lineWidth(0.8).rect(x, top, width, height).stroke();
+    doc.fillColor(item.accent).rect(x, top, width, 3.5).fill();
+    doc.restore();
+
+    doc.save();
+    doc.strokeColor(BORDER).lineWidth(0.7).roundedRect(x, top, width, height, 5).stroke();
     doc.restore();
 
     doc
       .fillColor(item.color)
       .font(fonts.bold)
-      .fontSize(9)
-      .text(item.label, x, top + 10, { width, align: 'center' });
+      .fontSize(8.2)
+      .text(item.label.toUpperCase(), x + 6, top + 11, { width: width - 12, align: 'center' });
     doc
       .fillColor(item.color)
       .font(fonts.bold)
-      .fontSize(13)
-      .text(item.value, x, top + 26, { width, align: 'center' });
+      .fontSize(13.5)
+      .text(item.value, x + 6, top + 28, { width: width - 12, align: 'center' });
   });
 
-  doc.y = top + height + 18;
+  const isPaid = dec(pendingAmount as any).lessThanOrEqualTo(0);
+  const statusText = isPaid
+    ? 'STATUS: PAID IN FULL'
+    : `STATUS: BALANCE DUE (${inr(pendingAmount, fonts)})`;
+  const statusBg = isPaid ? '#d1fae5' : '#fef3c7';
+  const statusColor = isPaid ? '#065f46' : '#92400e';
+  const pillY = top + height + 10;
+  const pillWidth = isPaid ? 148 : 220;
+  const pillX = MARGIN + CONTENT_WIDTH - pillWidth;
+
+  doc.save();
+  doc.fillColor(statusBg).roundedRect(pillX, pillY, pillWidth, 20, 4).fill();
+  doc.strokeColor(statusColor).lineWidth(0.6).roundedRect(pillX, pillY, pillWidth, 20, 4).stroke();
+  doc.restore();
+  doc
+    .fillColor(statusColor)
+    .font(fonts.bold)
+    .fontSize(8.3)
+    .text(statusText, pillX + 6, pillY + 6, { width: pillWidth - 12, align: 'center' });
+
+  doc.y = pillY + 34;
 }
 
 function drawSignatureAndFooter(doc: PDFKit.PDFDocument, fonts: FontSet): void {
-  ensureSpace(doc, 80);
-  const lineY = doc.y + 10;
+  ensureSpace(doc, 92);
+  const signTop = doc.y + 8;
+  const signWidth = 175;
+  const signX = MARGIN + CONTENT_WIDTH - signWidth;
+
   doc.save();
   doc.strokeColor(NAVY).lineWidth(1);
-  doc.moveTo(MARGIN + CONTENT_WIDTH - 165, lineY).lineTo(MARGIN + CONTENT_WIDTH, lineY).stroke();
+  doc.moveTo(signX, signTop + 14).lineTo(signX + signWidth, signTop + 14).stroke();
   doc.restore();
-  doc
-    .fillColor(MUTED)
-    .font(fonts.regular)
-    .fontSize(9.3)
-    .text('Authorized Signatory', MARGIN + CONTENT_WIDTH - 165, lineY + 6, {
-      width: 165,
-      align: 'right',
-    });
-
-  doc.y = lineY + 28;
-  doc.save();
-  doc.strokeColor(BORDER).lineWidth(0.6);
-  doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + CONTENT_WIDTH, doc.y).stroke();
-  doc.restore();
-
-  doc
-    .fillColor(MUTED)
-    .font(fonts.regular)
-    .fontSize(8.5)
-    .text(SERVICE_LINE, MARGIN, doc.y + 8, { width: CONTENT_WIDTH, align: 'center' });
   doc
     .fillColor(NAVY)
     .font(fonts.bold)
-    .fontSize(10)
-    .text('We value your trust — and look forward to serving you again.', MARGIN, doc.y + 4, {
+    .fontSize(9)
+    .text('For, Bhavesh Solanki', signX, signTop + 20, {
+      width: signWidth,
+      align: 'right',
+    });
+  doc
+    .fillColor(MUTED)
+    .font(fonts.regular)
+    .fontSize(8.4)
+    .text('Authorized Signatory', signX, signTop + 33, {
+      width: signWidth,
+      align: 'right',
+    });
+
+  const dividerY = signTop + 54;
+  doc.save();
+  doc.strokeColor('#e2e8f0').lineWidth(0.7).moveTo(MARGIN, dividerY).lineTo(MARGIN + CONTENT_WIDTH, dividerY).stroke();
+  doc.restore();
+
+  doc
+    .fillColor(MUTED)
+    .font(fonts.regular)
+    .fontSize(8.4)
+    .text(SERVICE_LINE, MARGIN, dividerY + 8, { width: CONTENT_WIDTH, align: 'center' });
+  doc
+    .fillColor(NAVY)
+    .font(fonts.bold)
+    .fontSize(9.8)
+    .text('We value your trust — and look forward to serving you again.', MARGIN, dividerY + 22, {
       width: CONTENT_WIDTH,
       align: 'center',
     });
@@ -477,11 +547,16 @@ export async function generatePdfReceipt(
       );
 
       sectionHeading(doc, fonts, 'PAYMENT SUMMARY');
-      drawSummary(doc, fonts, [
-        { label: 'Total Amount', value: inr(customer.amountTotal, fonts), bg: '#dbeafe', color: NAVY },
-        { label: 'Amount Collected', value: inr(totalPaid, fonts), bg: '#d1fae5', color: '#065f46' },
-        { label: 'Amount Pending', value: inr(totalPending, fonts), bg: '#fef3c7', color: '#92400e' },
-      ]);
+      drawSummary(
+        doc,
+        fonts,
+        [
+          { label: 'Total Amount', value: inr(customer.amountTotal, fonts), bg: '#eff6ff', color: NAVY, accent: NAVY },
+          { label: 'Amount Collected', value: inr(totalPaid, fonts), bg: '#ecfdf5', color: '#065f46', accent: '#059669' },
+          { label: 'Amount Pending', value: inr(totalPending, fonts), bg: '#fffbeb', color: '#92400e', accent: '#d97706' },
+        ],
+        totalPending,
+      );
 
       drawSignatureAndFooter(doc, fonts);
     },
@@ -548,11 +623,16 @@ export async function generateManualPdfReceipt(
       );
 
       sectionHeading(doc, fonts, 'PAYMENT SUMMARY');
-      drawSummary(doc, fonts, [
-        { label: 'Total Amount', value: inr(amountTotal, fonts), bg: '#dbeafe', color: NAVY },
-        { label: 'Amount Collected', value: inr(amountPaid, fonts), bg: '#d1fae5', color: '#065f46' },
-        { label: 'Amount Pending', value: inr(amountPending, fonts), bg: '#fef3c7', color: '#92400e' },
-      ]);
+      drawSummary(
+        doc,
+        fonts,
+        [
+          { label: 'Total Amount', value: inr(amountTotal, fonts), bg: '#eff6ff', color: NAVY, accent: NAVY },
+          { label: 'Amount Collected', value: inr(amountPaid, fonts), bg: '#ecfdf5', color: '#065f46', accent: '#059669' },
+          { label: 'Amount Pending', value: inr(amountPending, fonts), bg: '#fffbeb', color: '#92400e', accent: '#d97706' },
+        ],
+        amountPending,
+      );
 
       drawSignatureAndFooter(doc, fonts);
     },
