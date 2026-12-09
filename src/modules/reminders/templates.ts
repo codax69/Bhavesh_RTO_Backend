@@ -5,6 +5,7 @@ import {
   type WhatsAppTemplateKey,
 } from '../../models/WhatsAppTemplate.js';
 import { ApiError } from '../../utils/errors.js';
+import { dateOnly } from '../../utils/dates.js';
 import { dec } from '../../utils/money.js';
 import {
   effectiveEndDate,
@@ -78,6 +79,13 @@ export const CATEGORY_TEMPLATES: Record<string, string> = {
     'Please renew your license well before the expiry date.\n\n' +
     '📞 Contact us and we will guide you through the renewal process quickly and easily.\n\n' +
     '_Thank you for trusting us with your needs._ 🙏',
+  transfer:
+    '🔄 *Vehicle Transfer Update*\n\n' +
+    'Dear *{name}*,\n\n' +
+    'Here is an update regarding your *Vehicle Transfer* ({services}) for vehicle *{vehicle_number}* dated *{start_date}*.\n\n' +
+    '💰 Total: *{amount_total}* | Paid: *{amount_paid}* | Pending: *{amount_pending}*\n\n' +
+    '📞 Please contact us if you need any further assistance with your transfer process.\n\n' +
+    '_Thank you for trusting us with your needs._ 🙏',
 };
 
 export const RECEIPT_TEMPLATES: Record<'receipt_customer' | 'receipt_manual', string> = {
@@ -96,6 +104,7 @@ export const DEFAULT_TEMPLATES: Record<WhatsAppTemplateKey, string> = {
   fitness_puc: CATEGORY_TEMPLATES.fitness_puc,
   tax: CATEGORY_TEMPLATES.tax,
   license: CATEGORY_TEMPLATES.license,
+  transfer: CATEGORY_TEMPLATES.transfer,
   receipt_customer: RECEIPT_TEMPLATES.receipt_customer,
   receipt_manual: RECEIPT_TEMPLATES.receipt_manual,
 };
@@ -158,6 +167,11 @@ export const TEMPLATE_METADATA: Record<
   license: {
     label: 'License Reminder',
     description: 'Renewal reminder sent from the License page.',
+    kind: 'reminder',
+  },
+  transfer: {
+    label: 'Transfer Update',
+    description: 'WhatsApp update sent from the Transfer page.',
     kind: 'reminder',
   },
   receipt_customer: {
@@ -334,10 +348,15 @@ export function buildCustomerVariables(
   const services = extractCustomerServices(customer).map((item) => item.label);
   const catLabel =
     CATEGORY_LABELS[effectiveCategory as keyof typeof CATEGORY_LABELS] || effectiveCategory;
+  const rawStartDate =
+    effectiveStartDate(customer, effectiveCategory) ??
+    (customer.isBroker
+      ? dateOnly(customer.serviceDetails?.broker?.date_of_work ?? customer.dateOfWork ?? customer.startDate)
+      : null);
 
   return {
     name: customer.name || 'Customer',
-    start_date: formatDisplayDate(effectiveStartDate(customer, effectiveCategory)),
+    start_date: formatDisplayDate(rawStartDate),
     end_date: formatDisplayDate(effectiveEndDate(customer, effectiveCategory)),
     vehicle_number: customer.vehicleNumber || 'N/A',
     category: catLabel,

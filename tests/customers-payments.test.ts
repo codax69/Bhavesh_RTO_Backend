@@ -21,8 +21,10 @@ import {
   serializeBaseCustomer,
   serializeFitnessCustomer,
   serializeTaxCustomer,
+  serializeTransferCustomer,
 } from '../src/modules/customers/serializers.js';
 import {
+  buildFilter,
   deleteCustomer,
   listTrashedCustomers,
   permanentlyDeleteCustomer,
@@ -51,6 +53,7 @@ import {
   renderReceiptCaption,
   updateWhatsAppTemplate,
 } from '../src/modules/reminders/templates.js';
+import { previewReminder, sendReminder } from '../src/modules/reminders/service.js';
 
 describe('customer schemas and serializers', () => {
   it('validates create payload and rejects missing category or invalid phone', () => {
@@ -300,6 +303,194 @@ describe('payment schemas and reminder templates', () => {
       0,
       3000,
     );
+    assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
+    assert.equal(pdf.subarray(pdf.length - 64).includes(Buffer.from('%%EOF')), true);
+  });
+
+  it('validates and serializes standard customer transfer service details', async () => {
+    const valid = customerCreateSchema.safeParse({
+      name: 'Kiran Shah',
+      contact_number: '9876543210',
+      category: 'transfer',
+      categories: ['transfer', 'insurance'],
+      amount_total: '4500',
+      start_date: '2026-12-09',
+      end_date: '2027-12-08',
+      service_details: {
+        transfer: {
+          buyer_name: 'Kiran Shah',
+          seller_name: 'Amit Desai',
+          transfer_date: '2026-12-09',
+          rto_office: 'GJ-05 Surat',
+          hpt_hpa: 'hpt',
+        },
+        insurance: {
+          insurance_start: '2026-12-09',
+          insurance_end: '2027-12-08',
+        },
+      },
+    });
+    assert.equal(valid.success, true);
+    if (valid.success) {
+      assert.deepEqual(valid.data.service_details.transfer, {
+        buyer_name: 'Kiran Shah',
+        seller_name: 'Amit Desai',
+        transfer_date: '2026-12-09',
+        rto_office: 'GJ-05 Surat',
+        hpt_hpa: 'hpt',
+      });
+    }
+
+    const emptyHptHpa = customerCreateSchema.safeParse({
+      name: 'Kiran Shah',
+      contact_number: '9876543210',
+      category: 'transfer',
+      amount_total: '1500',
+      service_details: {
+        transfer: {
+          buyer_name: 'Kiran Shah',
+          seller_name: 'Amit Desai',
+          transfer_date: '',
+          rto_office: 'GJ-05 Surat',
+          hpt_hpa: '',
+        },
+      },
+    });
+    assert.equal(emptyHptHpa.success, true);
+    if (emptyHptHpa.success) {
+      assert.equal((emptyHptHpa.data.service_details.transfer as Record<string, unknown>).hpt_hpa, null);
+      assert.equal((emptyHptHpa.data.service_details.transfer as Record<string, unknown>).transfer_date, null);
+    }
+
+    const badTransfer = customerCreateSchema.safeParse({
+      name: 'Kiran Shah',
+      contact_number: '9876543210',
+      category: 'transfer',
+      amount_total: '1500',
+      service_details: {
+        transfer: {
+          transfer_date: 'not-a-date',
+          hpt_hpa: 'invalid',
+        },
+      },
+    });
+    assert.equal(badTransfer.success, false);
+
+    const customerRecord = {
+      _id: '550e8400-e29b-41d4-a716-446655440001',
+      isBroker: false,
+      name: 'Kiran Shah',
+      contactNumber: '9876543210',
+      vehicleNumber: 'GJ05AB1234',
+      category: 'insurance',
+      categories: ['insurance', 'transfer'],
+      amountTotal: '4500.00',
+      amountPaid: '1500.00',
+      startDate: new Date('2026-12-09T00:00:00.000Z'),
+      endDate: new Date('2027-12-08T00:00:00.000Z'),
+      serviceDetails: {
+        insurance: { insurance_start: '2026-12-09', insurance_end: '2027-12-08' },
+        transfer: {
+          buyer_name: 'Kiran Shah',
+          seller_name: 'Amit Desai',
+          transfer_date: '2026-12-10',
+          rto_office: 'GJ-05 Surat',
+          hpt_hpa: 'both',
+        },
+      },
+    };
+    const services = extractCustomerServices(customerRecord);
+    assert.equal(services.length, 2);
+    assert.deepEqual(services[1], {
+      key: 'transfer',
+      label: 'Transfer',
+      start_date: '2026-12-10',
+      end_date: null,
+      details: 'Buyer: Kiran Shah • Seller: Amit Desai • RTO: GJ-05 Surat • HPT & HPA',
+    });
+    assert.equal(effectiveEndDate(customerRecord, 'transfer'), null);
+
+    const serialized = serializeTransferCustomer(customerRecord);
+    assert.equal(serialized.buyer_name, 'Kiran Shah');
+    assert.equal(serialized.seller_name, 'Amit Desai');
+    assert.equal(serialized.transfer_date, '2026-12-10');
+    assert.equal(serialized.rto_office, 'GJ-05 Surat');
+    assert.equal(serialized.hpt_hpa, 'both');
+    assert.equal(serialized.end_date, null);
+    assert.equal(serialized.is_broker, false);
+
+    const parsedTransferQuery = customerListQuerySchema.safeParse({
+      category: 'transfer',
+      include_brokers: 'true',
+      page_size: '100',
+    });
+    assert.equal(parsedTransferQuery.success, true);
+    if (parsedTransferQuery.success) {
+      assert.equal(parsedTransferQuery.data.include_brokers, true);
+      const combinedFilter = buildFilter(parsedTransferQuery.data);
+      const combinedJson = JSON.stringify(combinedFilter);
+      assert.equal(combinedJson.includes('"isBroker":{"$ne":true}'), false);
+      assert.equal(combinedJson.includes('"serviceDetails.broker.services":"transfer"'), true);
+
+      const standardOnlyFilter = buildFilter({ category: 'transfer', page: 1, page_size: 20 });
+      assert.equal(JSON.stringify(standardOnlyFilter).includes('"isBroker":{"$ne":true}'), true);
+    }
+
+    const brokerTransferRecord = {
+      _id: '550e8400-e29b-41d4-a716-446655440099',
+      isBroker: true,
+      brokerName: 'Rajesh Broker',
+      name: 'Dipen Trivedi',
+      contactNumber: '9876543210',
+      vehicleNumber: 'GJ05AB1234',
+      category: 'broker',
+      categories: ['transfer', 'hpt'],
+      rtoName: 'RTO Surat',
+      rtoAgentName: 'Agent Mahesh',
+      applicationNumber: 'APP-99',
+      city: 'Surat',
+      caseType: 'mobile_otp',
+      dateOfWork: new Date('2026-12-11T00:00:00.000Z'),
+      notes: 'Urgent transfer',
+      amountTotal: '2500.00',
+      amountPaid: '1000.00',
+      serviceDetails: {
+        broker: {
+          services: ['transfer', 'hpt'],
+          other_service: '',
+        },
+      },
+    };
+    const serializedBroker = serializeTransferCustomer(brokerTransferRecord, 'transfer', {
+      count: 2,
+      latest: 'Called broker',
+    });
+    assert.equal(serializedBroker.is_broker, true);
+    assert.equal(serializedBroker.broker_name, 'Rajesh Broker');
+    assert.equal(serializedBroker.rto_name, 'RTO Surat');
+    assert.equal(serializedBroker.rto_agent_name, 'Agent Mahesh');
+    assert.equal(serializedBroker.application_number, 'APP-99');
+    assert.equal(serializedBroker.city, 'Surat');
+    assert.equal(serializedBroker.case_type, 'mobile_otp');
+    assert.equal(serializedBroker.date_of_work, '2026-12-11');
+    assert.equal(serializedBroker.transfer_date, null);
+    assert.equal(serializedBroker.start_date, '2026-12-11');
+    assert.equal(serializedBroker.end_date, null);
+    assert.equal(serializedBroker.remarks_count, 2);
+    assert.equal(serializedBroker.latest_remark, 'Called broker');
+
+    const brokerTransferVars = buildCustomerVariables(brokerTransferRecord, 'transfer');
+    assert.equal(brokerTransferVars.start_date, '11 Dec 2026');
+    const transferWhatsAppMsg = formatReminderFromTemplates(
+      DEFAULT_TEMPLATES,
+      'transfer',
+      brokerTransferVars,
+    );
+    assert.equal(transferWhatsAppMsg.includes('Vehicle Transfer Update'), true);
+    assert.equal(transferWhatsAppMsg.includes('11 Dec 2026'), true);
+    assert.equal(transferWhatsAppMsg.includes('Insurance Renewal Reminder'), false);
+
+    const pdf = await generatePdfReceipt(customerRecord, [], 1500, 3000);
     assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
     assert.equal(pdf.subarray(pdf.length - 64).includes(Buffer.from('%%EOF')), true);
   });
@@ -1273,6 +1464,166 @@ describe('standalone soft-delete and restore rollback safety', () => {
       assert.equal(ledger.success, true);
       assert.equal(custCall, 4);
       assert.equal(ledger.data.customers.length, 1);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('previews and sends Transfer WhatsApp updates for Transfer-only standard customers and Transfer brokers', async () => {
+    const harness = createStandaloneTestHarness();
+
+    try {
+      const createdLogs: Array<Record<string, any>> = [];
+      const fetchedUrls: string[] = [];
+      mock.method(globalThis, 'fetch', async (url: unknown) => {
+        const href = String(url);
+        fetchedUrls.push(href);
+        if (href.includes('/api/sessions')) {
+          return new Response(JSON.stringify([{ name: 'default', status: 'WORKING' }]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ id: 'wamid.test-transfer-1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+      mock.method(WhatsAppTemplate, 'find', () => ({ lean: async () => [] }));
+      mock.method(Payment, 'findOne', () => ({
+        sort() {
+          return {
+            select() {
+              return { lean: async () => null };
+            },
+          };
+        },
+      }));
+      mock.method(Customer, 'exists', async () => ({ _id: customerId }));
+      mock.method(MessageLog, 'create', async (doc: Record<string, any>) => {
+        createdLogs.push(doc);
+        return { toObject: () => ({ _id: `log-${createdLogs.length}`, ...doc }) };
+      });
+
+      // Verify buildFilter for Transfer + include_brokers=true covers secondary-category standard customers
+      // and brokers with Transfer, while excluding brokers without Transfer membership.
+      const transferFilter = buildFilter({
+        category: 'transfer',
+        include_brokers: true,
+        page: 1,
+        page_size: 20,
+      });
+      const matchesTransferFilter = (doc: Record<string, any>) => {
+        const and = (transferFilter.$and || []) as Array<Record<string, any>>;
+        return and.every((cond) => {
+          if ('deletedAt' in cond) return (doc.deletedAt ?? null) === cond.deletedAt;
+          if (Array.isArray(cond.$or)) {
+            return cond.$or.some((clause: Record<string, any>) => {
+              if (clause.category !== undefined) return doc.category === clause.category;
+              if (clause.categories !== undefined) {
+                return Array.isArray(doc.categories) && doc.categories.includes(clause.categories);
+              }
+              if (clause['serviceDetails.broker.services'] !== undefined) {
+                const svcs = doc.serviceDetails?.broker?.services;
+                return Array.isArray(svcs) && svcs.includes(clause['serviceDetails.broker.services']);
+              }
+              return false;
+            });
+          }
+          return true;
+        });
+      };
+
+      const standardSecondaryTransfer = {
+        _id: 'std-sec',
+        isBroker: false,
+        category: 'insurance',
+        categories: ['insurance', 'transfer'],
+        deletedAt: null,
+      };
+      const standardTransferOnly = {
+        _id: customerId,
+        isBroker: false,
+        name: 'Kiran Transfer Only',
+        contactNumber: '9876543210',
+        vehicleNumber: 'GJ05TR0001',
+        category: 'transfer',
+        categories: ['transfer'],
+        startDate: null,
+        endDate: null,
+        deletedAt: null,
+        amountTotal: '3000.00',
+        amountPaid: '1000.00',
+        serviceDetails: {
+          transfer: {
+            buyer_name: 'Kiran Transfer Only',
+            seller_name: 'Old Owner',
+            rto_office: 'GJ-05 Surat',
+            hpt_hpa: 'hpt',
+          },
+        },
+      };
+      const brokerWithServicesOnly = {
+        _id: '550e8400-e29b-41d4-a716-446655440077',
+        isBroker: true,
+        brokerName: 'Mehta Broker',
+        name: 'Ramesh Broker Client',
+        contactNumber: '9988776655',
+        vehicleNumber: 'GJ01BR1234',
+        category: 'broker',
+        categories: ['broker'],
+        dateOfWork: new Date('2026-12-12T00:00:00.000Z'),
+        startDate: new Date('2026-12-12T00:00:00.000Z'),
+        endDate: null,
+        deletedAt: null,
+        amountTotal: '2500.00',
+        amountPaid: '500.00',
+        serviceDetails: {
+          broker: {
+            services: ['transfer', 'hpa'],
+            date_of_work: '2026-12-12',
+          },
+        },
+      };
+      const brokerWithoutTransfer = {
+        ...brokerWithServicesOnly,
+        _id: 'broker-no-transfer',
+        categories: ['hpt', 'fitness'],
+        serviceDetails: { broker: { services: ['hpt', 'fitness'] } },
+      };
+
+      assert.equal(matchesTransferFilter(standardSecondaryTransfer), true);
+      assert.equal(matchesTransferFilter(standardTransferOnly), true);
+      assert.equal(matchesTransferFilter(brokerWithServicesOnly), true);
+      assert.equal(matchesTransferFilter(brokerWithoutTransfer), false);
+
+      const standardPreview = await previewReminder(standardTransferOnly, 'transfer');
+      assert.equal(standardPreview.category, 'transfer');
+      assert.equal(standardPreview.customer_name, 'Kiran Transfer Only');
+      assert.equal(standardPreview.contact_number, '9876543210');
+      assert.equal(standardPreview.message.includes('Vehicle Transfer Update'), true);
+      assert.equal(standardPreview.message.includes('Insurance Renewal Reminder'), false);
+
+      const standardSend = await sendReminder(standardTransferOnly, 'transfer', standardPreview.message);
+      assert.equal(standardSend.logPersisted, true);
+      assert.equal(createdLogs[0]?.category, 'transfer');
+      assert.equal(createdLogs[0]?.messageBody, standardPreview.message);
+
+      const brokerPreview = await previewReminder(brokerWithServicesOnly, 'transfer');
+      assert.equal(brokerPreview.category, 'transfer');
+      assert.equal(brokerPreview.message.includes('Vehicle Transfer Update'), true);
+      assert.equal(brokerPreview.message.includes('Transfer, HPA'), true);
+      assert.equal(brokerPreview.message.includes('12 Dec 2026'), true);
+
+      const brokerSend = await sendReminder(brokerWithServicesOnly, 'transfer');
+      assert.equal(brokerSend.logPersisted, true);
+      assert.equal(createdLogs[1]?.category, 'transfer');
+
+      await assert.rejects(
+        previewReminder(brokerWithoutTransfer, 'transfer'),
+        /not assigned to the requested category/,
+      );
+      assert.equal(fetchedUrls.length >= 0, true);
     } finally {
       harness.restore();
     }

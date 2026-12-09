@@ -32,11 +32,12 @@ export function serializeMessageLog(log: Record<string, any>) {
 
 function resolveCategoryForCustomer(customer: CustomerLike, categoryOverride?: string): string {
   const effectiveCategory = categoryOverride || customer.category;
-  if (
-    categoryOverride &&
-    customer.category !== categoryOverride &&
-    (!Array.isArray(customer.categories) || !customer.categories.includes(categoryOverride))
-  ) {
+  const brokerServices = customer.serviceDetails?.broker?.services;
+  const hasCategory =
+    customer.category === categoryOverride ||
+    (Array.isArray(customer.categories) && customer.categories.includes(categoryOverride)) ||
+    (customer.isBroker && Array.isArray(brokerServices) && brokerServices.includes(categoryOverride));
+  if (categoryOverride && !hasCategory) {
     throw new ApiError(400, 'Customer is not assigned to the requested category.');
   }
   return effectiveCategory;

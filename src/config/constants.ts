@@ -34,7 +34,15 @@ export const CATEGORY_LABELS: Record<Category, string> = {
   other: 'Other',
 };
 
-export const DASHBOARD_CATEGORIES = ['insurance', 'permit', 'fitness', 'puc', 'tax', 'license'] as const;
+export const DASHBOARD_CATEGORIES = [
+  'insurance',
+  'permit',
+  'fitness',
+  'puc',
+  'tax',
+  'license',
+  'transfer',
+] as const;
 
 export const BROKER_CATEGORIES = [
   'transfer',

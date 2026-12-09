@@ -11,6 +11,7 @@ export const WHATSAPP_TEMPLATE_KEYS = [
   'fitness_puc',
   'tax',
   'license',
+  'transfer',
   'receipt_customer',
   'receipt_manual',
 ] as const;

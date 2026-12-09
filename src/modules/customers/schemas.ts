@@ -81,6 +81,58 @@ const booleanField = z.preprocess((value) => {
   return value;
 }, z.boolean());
 
+const HPT_HPA_CHOICES = ['', 'none', 'hpt', 'hpa', 'both'] as const;
+
+const transferServiceDetailSchema = z
+  .object({
+    buyer_name: nullableString(150),
+    seller_name: nullableString(150),
+    transfer_date: dateOnlyField,
+    start_date: dateOnlyField,
+    end_date: dateOnlyField,
+    rto_office: nullableString(150),
+    hpt_hpa: z
+      .enum(HPT_HPA_CHOICES)
+      .nullable()
+      .optional()
+      .transform((value) => (!value || value === 'none' ? null : value)),
+  })
+  .passthrough();
+
+const serviceDetailsField = z
+  .record(z.unknown())
+  .nullable()
+  .optional()
+  .transform((value) => value || {})
+  .superRefine((details, ctx) => {
+    if (details.transfer === undefined || details.transfer === null) return;
+    if (typeof details.transfer !== 'object' || Array.isArray(details.transfer)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['transfer'],
+        message: 'Transfer details must be an object.',
+      });
+      return;
+    }
+    const parsed = transferServiceDetailSchema.safeParse(details.transfer);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['transfer', ...issue.path],
+          message: issue.message,
+        });
+      }
+    }
+  })
+  .transform((details) => {
+    if (!details.transfer || typeof details.transfer !== 'object' || Array.isArray(details.transfer)) {
+      return details;
+    }
+    const parsed = transferServiceDetailSchema.safeParse(details.transfer);
+    return parsed.success ? { ...details, transfer: parsed.data } : details;
+  });
+
 const customerFields = z.object({
   name: z
     .string({ required_error: 'This field is required.' })
@@ -101,7 +153,7 @@ const customerFields = z.object({
     }),
   category: categoryField.optional(),
   categories: categoriesField.optional(),
-  service_details: z.record(z.unknown()).nullable().optional().transform((value) => value || {}),
+  service_details: serviceDetailsField,
   vehicle_number: nullableString(20),
   reference_name: nullableString(150),
   start_date: dateOnlyField,
@@ -143,6 +195,7 @@ export const customerPatchSchema = customerFields
 export const customerListQuerySchema = z.object({
   category: categoryField.optional(),
   is_broker: booleanField.optional(),
+  include_brokers: booleanField.optional(),
   broker_name: z.string().trim().optional(),
   rto_name: z.string().trim().optional(),
   city: z.string().trim().optional(),

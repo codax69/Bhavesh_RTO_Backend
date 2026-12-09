@@ -24,6 +24,7 @@ type CustomerLike = Record<string, any>;
 interface ListQuery {
   category?: string;
   is_broker?: boolean;
+  include_brokers?: boolean;
   broker_name?: string;
   rto_name?: string;
   city?: string;
@@ -72,14 +73,23 @@ async function remarksFor(
   return result;
 }
 
-function buildFilter(query: ListQuery, includeDeleted = false): FilterQuery<ICustomer> {
+export function buildFilter(query: ListQuery, includeDeleted = false): FilterQuery<ICustomer> {
   const conditions: FilterQuery<ICustomer>[] = [
     includeDeleted ? { deletedAt: { $ne: null } } : { deletedAt: null },
   ];
 
   if (query.category) {
-    conditions.push({ $or: [{ category: query.category }, { categories: query.category }] });
-    conditions.push({ isBroker: { $ne: true } });
+    const categoryOr: FilterQuery<ICustomer>[] = [
+      { category: query.category },
+      { categories: query.category },
+    ];
+    if (query.include_brokers || query.is_broker === true) {
+      categoryOr.push({ 'serviceDetails.broker.services': query.category });
+    }
+    conditions.push({ $or: categoryOr });
+    if (!query.include_brokers && query.is_broker !== true) {
+      conditions.push({ isBroker: { $ne: true } });
+    }
   }
 
   if (query.is_broker !== undefined) {
@@ -108,6 +118,9 @@ function buildFilter(query: ListQuery, includeDeleted = false): FilterQuery<ICus
         { rtoAgentName: regex },
         { applicationNumber: regex },
         { city: regex },
+        { 'serviceDetails.transfer.buyer_name': regex },
+        { 'serviceDetails.transfer.seller_name': regex },
+        { 'serviceDetails.transfer.rto_office': regex },
       ],
     });
   }
@@ -187,11 +200,18 @@ export async function listCustomers(req: Request, query: ListQuery) {
     .lean<CustomerLike[]>();
 
   const categorySerializer = query.category ? CATEGORY_SERIALIZERS[query.category] : undefined;
-  const remarks = categorySerializer ? new Map<string, RemarkSummary>() : await remarksFor(customers.map((c) => c._id));
+  const includeRemarks = !categorySerializer || query.category === 'transfer';
+  const remarks = includeRemarks
+    ? await remarksFor(customers.map((c) => c._id))
+    : new Map<string, RemarkSummary>();
 
   const data = customers.map((customer) =>
     categorySerializer
-      ? categorySerializer(customer, query.category)
+      ? categorySerializer(
+          customer,
+          query.category,
+          remarks.get(customer._id) || { count: 0, latest: null },
+        )
       : serializeBaseCustomer(customer, remarks.get(customer._id) || { count: 0, latest: null }),
   );
 

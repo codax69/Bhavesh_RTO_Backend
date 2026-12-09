@@ -36,6 +36,16 @@ function serviceDates(customer: CustomerLike, key: string, legacyKeys: string[] 
     if (value instanceof Date && !Number.isNaN(value.getTime())) return dateOnly(value);
     return null;
   };
+  if (activeKey === 'transfer') {
+    return {
+      start_date:
+        serviceDate(service.transfer_date) ??
+        serviceDate(service.transfer_start) ??
+        serviceDate(service.start_date) ??
+        (customer.category === 'transfer' ? serviceDate(customer.startDate) : null),
+      end_date: null,
+    };
+  }
   return {
     start_date:
       serviceDate(service[`${activeKey}_start`]) ??
@@ -72,6 +82,12 @@ function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+const HPT_HPA_LABELS: Record<string, string> = {
+  hpt: 'HPT',
+  hpa: 'HPA',
+  both: 'HPT & HPA',
+};
+
 function formatServiceDetails(key: string, detailObj: Record<string, any>): string | null {
   const parts: string[] = [];
   if (key === 'insurance') {
@@ -86,6 +102,15 @@ function formatServiceDetails(key: string, detailObj: Record<string, any>): stri
     const licenseNo = cleanText(detailObj.license_number);
     if (licenseType) parts.push(licenseType);
     if (licenseNo) parts.push(`License: ${licenseNo}`);
+  } else if (key === 'transfer') {
+    const buyer = cleanText(detailObj.buyer_name);
+    const seller = cleanText(detailObj.seller_name);
+    const rtoOffice = cleanText(detailObj.rto_office);
+    const hptHpa = HPT_HPA_LABELS[cleanText(detailObj.hpt_hpa).toLowerCase()];
+    if (buyer) parts.push(`Buyer: ${buyer}`);
+    if (seller) parts.push(`Seller: ${seller}`);
+    if (rtoOffice) parts.push(`RTO: ${rtoOffice}`);
+    if (hptHpa) parts.push(hptHpa);
   }
   return parts.length ? parts.join(' • ') : null;
 }
@@ -259,9 +284,42 @@ export function serializeLicenseCustomer(customer: CustomerLike) {
   return serializeSimple(customer, serviceDates(customer, 'license'));
 }
 
+export function serializeTransferCustomer(
+  customer: CustomerLike,
+  _categoryKey?: string,
+  remarks: RemarkSummary = { count: 0, latest: null },
+) {
+  const detailsRoot = customer.serviceDetails || {};
+  const transfer = detailsRoot.transfer || {};
+  const broker = detailsRoot.broker || {};
+  const dates = serviceDates(customer, 'transfer');
+  const effectiveTransferDate =
+    dates.start_date ?? dateOnly(broker.date_of_work ?? customer.dateOfWork ?? customer.startDate) ?? null;
+
+  return {
+    ...serializeBaseCustomer(customer, remarks),
+    broker_name: customer.brokerName ?? broker.broker_name ?? null,
+    rto_name: customer.rtoName ?? broker.rto_name ?? null,
+    rto_agent_name: customer.rtoAgentName ?? broker.rto_agent_name ?? null,
+    application_number: customer.applicationNumber ?? broker.application_number ?? null,
+    city: customer.city ?? broker.city ?? null,
+    case_type: customer.caseType ?? broker.case_type ?? null,
+    date_of_work: dateOnly(customer.dateOfWork ?? broker.date_of_work),
+    other_service: cleanText(broker.other_service) || null,
+    buyer_name: transfer.buyer_name ?? null,
+    seller_name: transfer.seller_name ?? null,
+    transfer_date: dates.start_date,
+    rto_office: transfer.rto_office ?? null,
+    hpt_hpa: transfer.hpt_hpa ?? null,
+    start_date: effectiveTransferDate,
+    end_date: null,
+  };
+}
+
 export type CategorySerializer = (
   customer: CustomerLike,
   categoryKey?: string,
+  remarks?: RemarkSummary,
 ) => Record<string, unknown>;
 
 export const CATEGORY_SERIALIZERS: Record<string, CategorySerializer> = {
@@ -272,6 +330,7 @@ export const CATEGORY_SERIALIZERS: Record<string, CategorySerializer> = {
   tax: serializeTaxCustomer,
   fitness_puc: serializeFitnessPucCustomer,
   license: serializeLicenseCustomer,
+  transfer: serializeTransferCustomer,
 };
 
 export function categoryLabel(category: string | null | undefined): string {
