@@ -1,15 +1,10 @@
+import './setupEnv.js';
 import assert from 'node:assert/strict';
 import { pbkdf2Sync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { hashPassword, passwordErrors, verifyPassword } from '../src/modules/auth/password.js';
-
-process.env.NODE_ENV ||= 'test';
-process.env.MONGODB_URI ||= 'mongodb://127.0.0.1:27017/rto-unit-test';
-process.env.SECRET_KEY ||= 'unit-test-secret-key-at-least-16-chars';
-process.env.SESSION_SECRET ||= 'unit-test-session-secret-at-least-16-chars';
-
-const tokens = await import('../src/modules/auth/tokens.js');
-const { runWithAdminCapacityReservation } = await import('../src/modules/auth/adminCapacity.js');
+import * as tokens from '../src/modules/auth/tokens.js';
+import { runWithAdminCapacityReservation } from '../src/modules/auth/adminCapacity.js';
 
 describe('password hashing and validation', () => {
   it('hashes and verifies passwords including >72-byte passwords', async () => {
