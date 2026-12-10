@@ -198,6 +198,8 @@ export const customerListQuerySchema = z.object({
   include_brokers: booleanField.optional(),
   broker_name: z.string().trim().optional(),
   rto_name: z.string().trim().optional(),
+  rto_agent_name: z.string().trim().optional(),
+  agent_name: z.string().trim().optional(),
   city: z.string().trim().optional(),
   application_number: z.string().trim().optional(),
   search: z.string().trim().optional(),

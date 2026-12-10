@@ -101,6 +101,32 @@ describe('customer schemas and serializers', () => {
     assert.equal(trashQuery.search, 'ramesh');
     assert.equal(trashQuery.page, 2);
     assert.equal(trashQuery.page_size, 10000);
+
+    const agentQuery = customerListQuerySchema.parse({ rto_agent_name: '  Rajesh  ' });
+    assert.equal(agentQuery.rto_agent_name, 'Rajesh');
+    assert.deepEqual(buildFilter(agentQuery).$and, [
+      { deletedAt: null },
+      {
+        $or: [
+          { rtoAgentName: { $regex: 'Rajesh', $options: 'i' } },
+          { 'serviceDetails.broker.rto_agent_name': { $regex: 'Rajesh', $options: 'i' } },
+        ],
+      },
+    ]);
+
+    const aliasFilter = JSON.stringify(buildFilter(customerListQuerySchema.parse({ agent_name: 'Kiran' })));
+    assert.match(aliasFilter, /Kiran/);
+
+    const aliBrokerFilter = buildFilter(
+      customerListQuerySchema.parse({ is_broker: 'true', rto_agent_name: 'ali' }),
+    );
+    const agentClause = aliBrokerFilter.$and?.find((c) => Array.isArray((c as { $or?: unknown[] }).$or)) as {
+      $or: Array<{ rtoAgentName?: { $regex: string; $options: string } }>;
+    };
+    const rxSpec = agentClause.$or[0]!.rtoAgentName!;
+    const rx = new RegExp(rxSpec.$regex, rxSpec.$options);
+    assert.equal(rx.test('Alice'), true);
+    assert.equal(rx.test('Bob'), false);
   });
 
   it('serializes deleted_at and defaults deletedAt to null on customer tree models', () => {

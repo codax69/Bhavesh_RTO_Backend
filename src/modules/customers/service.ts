@@ -27,6 +27,8 @@ interface ListQuery {
   include_brokers?: boolean;
   broker_name?: string;
   rto_name?: string;
+  rto_agent_name?: string;
+  agent_name?: string;
   city?: string;
   application_number?: string;
   search?: string;
@@ -102,6 +104,13 @@ export function buildFilter(query: ListQuery, includeDeleted = false): FilterQue
 
   if (query.broker_name) contains('brokerName', query.broker_name);
   if (query.rto_name) contains('rtoName', query.rto_name);
+  const agentName = query.rto_agent_name || query.agent_name;
+  if (agentName) {
+    const agentRegex = { $regex: escapeRegex(agentName), $options: 'i' };
+    conditions.push({
+      $or: [{ rtoAgentName: agentRegex }, { 'serviceDetails.broker.rto_agent_name': agentRegex }],
+    });
+  }
   if (query.city) contains('city', query.city);
   if (query.application_number) contains('applicationNumber', query.application_number);
 
